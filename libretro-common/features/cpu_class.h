@@ -70,7 +70,7 @@
 #ifndef CPU_CLASS_SYSFS
 #define CPU_CLASS_SYSFS "/sys/devices/system/cpu"
 #endif
-#define CPU_CLASS_CAPACITY_PCT 70
+#define CPU_CLASS_CAPACITY_PCT 85
 #define CPU_CLASS_FREQ_PCT     85
 #define CPU_CLASS_MAX_IDS      256
 
