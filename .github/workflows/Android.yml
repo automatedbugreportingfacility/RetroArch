@@ -32,6 +32,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic-v1'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
 
@@ -48,8 +49,23 @@ jobs:
         distribution: 'temurin'
         cache: 'gradle'
 
-    - name: Compile RA
+    - name: Compile RA with persistent diagnostic signing key
+      env:
+        DIAGNOSTIC_KEYSTORE_B64: ${{ secrets.DIAGNOSTIC_KEYSTORE_B64 }}
+        ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD: ${{ secrets.DIAGNOSTIC_KEYSTORE_PASSWORD }}
+        ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.DIAGNOSTIC_KEYSTORE_PASSWORD }}
+        ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS: retroarch-diagnostic
       run: |
+        set -eu
+        if [ -z "$DIAGNOSTIC_KEYSTORE_B64" ] || [ -z "$ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD" ]; then
+          echo "Missing diagnostic signing secrets; refusing to build with an ephemeral key." >&2
+          exit 1
+        fi
+        umask 077
+        export ORG_GRADLE_PROJECT_RELEASE_STORE_FILE="$RUNNER_TEMP/retroarch-diagnostic.p12"
+        trap 'rm -f "$ORG_GRADLE_PROJECT_RELEASE_STORE_FILE"' EXIT
+        printf '%s' "$DIAGNOSTIC_KEYSTORE_B64" | base64 --decode > "$ORG_GRADLE_PROJECT_RELEASE_STORE_FILE"
+        unset DIAGNOSTIC_KEYSTORE_B64
         cd pkg/android/phoenix
         # A repository that answers with a server error is retried with
         # a backoff (2 s doubling, six tries) before Gradle gives up on
@@ -58,7 +74,7 @@ jobs:
         # built; any other failure fails the step at once.
         set -o pipefail
         for i in 1 2 3; do
-          ./gradlew checkNativeBuildParallelism assembleAarch64Release \
+          ./gradlew checkNativeBuildParallelism assembleAarch64Release --no-daemon --no-configuration-cache \
             -Dorg.gradle.internal.repository.max.tentatives=6 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
             2>&1 | tee gradle.log && break
