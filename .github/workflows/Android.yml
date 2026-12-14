@@ -58,7 +58,7 @@ jobs:
         # built; any other failure fails the step at once.
         set -o pipefail
         for i in 1 2 3; do
-          ./gradlew checkNativeBuildParallelism assembleDebug \
+          ./gradlew checkNativeBuildParallelism assembleAarch64Release \
             -Dorg.gradle.internal.repository.max.tentatives=6 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
             2>&1 | tee gradle.log && break
@@ -72,7 +72,7 @@ jobs:
     - name: Verify 64-bit APK alignment
       run: |
         set -eu
-        for apk in pkg/android/phoenix/build/outputs/apk/{aarch64,quest}/debug/*.apk; do
+        for apk in pkg/android/phoenix/build/outputs/apk/aarch64/release/*.apk; do
           python3 tools/android_elf_alignment.py "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
         done
@@ -85,9 +85,7 @@ jobs:
       with:
         name: retroarch-android-${{ steps.slug.outputs.sha8 }}
         path: |
-          pkg/android/phoenix/build/outputs/apk/normal/debug/phoenix-normal-debug.apk
-          pkg/android/phoenix/build/outputs/apk/aarch64/debug/phoenix-aarch64-debug.apk
-          pkg/android/phoenix/build/outputs/apk/quest/debug/phoenix-quest-debug.apk
+          pkg/android/phoenix/build/outputs/apk/aarch64/release/phoenix-aarch64-release.apk
 
   vp9-stack-abi:
     runs-on: ubuntu-latest
