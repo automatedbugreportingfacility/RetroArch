@@ -15396,6 +15396,9 @@ unsigned menu_displaylist_build_list(
             static menu_displaylist_build_info_selective_t build_list[] = {
                {MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_AUTO,       PARSE_ONLY_FLOAT, true},
                {MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_GATED, PARSE_ONLY_BOOL,  true},
+#ifdef ANDROID
+               {MENU_ENUM_LABEL_DIAGNOSTIC_TRACE_RECORDING,    PARSE_ONLY_BOOL,  true},
+#endif
                /* Auto-reset toggle is redundant when gated sampling
                 * is active (no contamination enters the buffer to
                 * begin with), so it is hidden in that case to keep

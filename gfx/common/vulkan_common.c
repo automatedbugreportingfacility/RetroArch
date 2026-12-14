@@ -84,6 +84,7 @@ static void sw2_kept_release(gfx_ctx_vulkan_data_t *vk, bool surface);
 
 #include "../../verbosity.h"
 #include "../../configuration.h"
+#include "../../diagnostics/ra_trace.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -3446,6 +3447,8 @@ static void vulkan_destroy_swapchain(gfx_ctx_vulkan_data_t *vk)
 {
    unsigned i;
    unsigned j;
+   if (ra_trace_active() && vk->swapchain != VK_NULL_HANDLE)
+      ra_trace_swapchain_reset();
 
    vk->context.flags &= ~(VK_CTX_FLAG_DEFERRED_PRESENT
          | VK_CTX_FLAG_FRAME_SLOT_PENDING);
@@ -7165,16 +7168,35 @@ retro_time_t vulkan_last_present_time(gfx_ctx_vulkan_data_t *vk)
    uint32_t count = 8;
    uint32_t i;
    uint64_t latest = 0;
+   VkResult query_result;
 
    if (!vk || !vk->display_timing_supported || !vk->display_timing_query
          || vk->swapchain == VK_NULL_HANDLE)
       return 0;
    query = (PFN_vkGetPastPresentationTimingGOOGLE)vk->display_timing_query;
-   if (query(vk->context.device, vk->swapchain, &count, timings) < 0)
+   ra_trace_mark(RA_TRACE_QUERY_BEGIN, 0, count);
+   query_result = query(vk->context.device, vk->swapchain, &count, timings);
+   if (query_result < 0)
+   {
+      ra_trace_mark(RA_TRACE_QUERY_END, 0, query_result);
       return 0;
+   }
+   ra_trace_mark(RA_TRACE_QUERY_END, (uint64_t)query_result, count);
    for (i = 0; i < count; i++)
+   {
       if (timings[i].actualPresentTime > latest)
          latest = timings[i].actualPresentTime;
+#ifdef ANDROID
+      if (ra_trace_active() && timings[i].actualPresentTime)
+      {
+         uint64_t id = ra_trace_present_id(timings[i].presentID);
+         ra_trace_feedback(RA_TRACE_PRESENT_FEEDBACK, id, timings[i].actualPresentTime);
+         ra_trace_feedback(RA_TRACE_PRESENT_EARLIEST, id, timings[i].earliestPresentTime);
+         ra_trace_feedback(RA_TRACE_PRESENT_DESIRED, id, timings[i].desiredPresentTime);
+         ra_trace_mark(RA_TRACE_PRESENT_MARGIN, id, timings[i].presentMargin);
+      }
+#endif
+   }
    return (retro_time_t)(latest / 1000);
 }
 
@@ -7979,6 +8001,14 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
    VkPresentTimeGOOGLE ptime;
    VkResult result                 = VK_SUCCESS;
    VkResult err                    = VK_SUCCESS;
+#ifdef ANDROID
+   uint64_t trace_id = 0;
+   if (ra_trace_active())
+   {
+      bool supported = vk->display_timing_supported && vk->display_timing_query;
+      ra_trace_mark(RA_TRACE_TIMING_SUPPORT, 0, supported);
+   }
+#endif
 
    present.sType                   = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
    present.pNext                   = NULL;
@@ -7999,6 +8029,9 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
       ptime.presentID            = ++vk->present_id;
       ptime.desiredPresentTime   = 0;
       present.pNext              = &times;
+#ifdef ANDROID
+      trace_id = ra_trace_present_id(ptime.presentID);
+#endif
    }
 
    /* queue_lock is for the queue call and is dropped the moment it
@@ -8025,7 +8058,13 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
 #ifdef HAVE_THREADS
       slock_lock(vk->context.queue_lock);
 #endif
+#ifdef ANDROID
+      ra_trace_mark(RA_TRACE_PRESENT_BEGIN, trace_id, index);
+#endif
       err = vkQueuePresentKHR(vk->context.queue, &present);
+#ifdef ANDROID
+      ra_trace_mark(RA_TRACE_PRESENT_END, trace_id, err == VK_SUCCESS ? result : err);
+#endif
 #ifdef HAVE_THREADS
       slock_unlock(vk->context.queue_lock);
 #endif

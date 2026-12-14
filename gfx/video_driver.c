@@ -43,6 +43,8 @@
 #include <formats/video_hw_frame.h>
 #include "../cores/internal_cores.h"
 #include "video_driver.h"
+#include "../diagnostics/ra_frame_metrics.h"
+#include "../diagnostics/ra_trace.h"
 #include "common/video_mode_select.h"
 #include "video_hdr_metadata.h"
 #include "gfx_media_display.h"
@@ -916,6 +918,23 @@ const video_driver_t *video_drivers[] = {
 };
 
 static video_driver_state_t video_driver_st;
+
+#ifdef ANDROID
+#include "../diagnostics/ra_trace_android.inc"
+#endif
+
+static ra_frame_metrics_t diagnostic_metrics;
+static int64_t diagnostic_scratch[MEASURE_FRAME_TIME_SAMPLES_COUNT];
+static retro_time_t diagnostic_metrics_time;
+static uint64_t diagnostic_metrics_count;
+
+void video_driver_diag_boundary(void)
+{
+   if (video_driver_st.diagnostic_baseline_valid || video_driver_st.last_present_time)
+      ra_trace_mark(RA_TRACE_BOUNDARY, 0, 0);
+   video_driver_st.diagnostic_baseline_valid = 0;
+   video_driver_st.last_present_time = 0;
+}
 static gfx_media_display_owner_t video_media_refresh_owner;
 static retro_atomic_int_t video_media_refresh_output_changed = RETRO_ATOMIC_INT_INITIALIZER(0);
 #if defined(HAVE_X11) && defined(HAVE_XRANDR)
@@ -4816,6 +4835,7 @@ void video_driver_free_internal(void)
 #endif
 
    video_st->max_geometry_capacity = 0;
+   video_driver_diag_boundary();
    command_event(CMD_EVENT_OVERLAY_UNLOAD, NULL);
    /* The next driver's window may be on another output */
    video_st->window_refresh_hint  = 0.0f;
@@ -6614,49 +6634,21 @@ void video_driver_set_overlay_viewport(const struct overlay *active)
 bool video_monitor_fps_statistics(double *refresh_rate,
       double *deviation, unsigned *sample_points)
 {
-   unsigned i;
-   retro_time_t accum             = 0;
-   retro_time_t avg               = 0;
-   retro_time_t accum_var         = 0;
-   unsigned samples               = 0;
+   ra_frame_metrics_t m;
+   unsigned samples;
    video_driver_state_t *video_st = &video_driver_st;
-
 #ifdef HAVE_THREADS
    if (VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st))
       return false;
 #endif
-
-   if ((samples = MIN(MEASURE_FRAME_TIME_SAMPLES_COUNT,
-         (unsigned)video_st->frame_time_count)) < 2)
-      return false;
-
-   /* Measure statistics on frame time (microsecs), *not* FPS. */
-   for (i = 0; i < samples; i++)
-   {
-      accum += video_st->frame_time_samples[i];
-#if 0
-      RARCH_LOG("[Video] Interval #%u: %d usec / frame.\n",
-            i, (int)frame_time_samples[i]);
-#endif
-   }
-
-   avg = accum / samples;
-
-   /* Drop first measurement. It is likely to be bad. */
-   for (i = 0; i < samples; i++)
-   {
-      retro_time_t diff  = video_st->frame_time_samples[i] - avg;
-      accum_var         += diff * diff;
-   }
-
-   *deviation            = sqrt((double)accum_var / (samples - 1)) / avg;
-
-   if (refresh_rate)
-      *refresh_rate      = 1000000.0 / avg;
-
-   if (sample_points)
-      *sample_points     = samples;
-
+   samples = (unsigned)MIN((uint64_t)MEASURE_FRAME_TIME_SAMPLES_COUNT,
+         video_st->frame_time_count);
+   if (samples < 2) return false;
+   m = ra_frame_measure(video_st->frame_time_samples, samples, NULL);
+   if (m.mean <= 0.0) return false;
+   if (deviation) *deviation = m.sd / m.mean;
+   if (refresh_rate) *refresh_rate = 1000000.0 / m.mean;
+   if (sample_points) *sample_points = samples;
    return true;
 }
 
@@ -6946,6 +6938,11 @@ void video_driver_monitor_reset(void)
 {
    video_driver_state_t *video_st = &video_driver_st;
    video_st->frame_time_count = 0;
+   video_st->diagnostic_last_sample = 0;
+   diagnostic_metrics_count = 0;
+   diagnostic_metrics_time = 0;
+   memset(&diagnostic_metrics, 0, sizeof(diagnostic_metrics));
+   video_driver_diag_boundary();
 }
 
 void video_driver_set_aspect_ratio(void)
@@ -10847,6 +10844,10 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
       video_driver_modify_disp_flags(0, VIDEO_FLAG_STARTED_FULLSCREEN);
 
    /* Reset video frame count */
+   video_driver_monitor_reset();
+   video_st->diagnostic_display_seen = false;
+   video_st->diagnostic_display_requested = false;
+   video_st->diagnostic_previous_display = false;
    video_st->frame_count             = 0;
    video_st->frame_drop_count        = 0;
 
@@ -11407,6 +11408,8 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
    audio_driver_state_t *audio_st         = audio_state_get_ptr();
    audio_statistics_t audio_stats;
    double stddev                          = 0.0;
+   retro_time_t diagnostic_now = cpu_features_get_time_usec();
+   bool diagnostic_threaded = VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st);
    /* The driver's name, not the wrapper's under threaded video. */
    const char *video_ident                = video_driver_get_ident();
    const void *cache_data                 = NULL;
@@ -11431,7 +11434,18 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
    audio_stats.close_to_blocking          = 0.0f;
 
    audio_compute_buffer_statistics(&audio_stats);
-   video_monitor_fps_statistics(NULL, &stddev, NULL);
+   if (!diagnostic_threaded && (!diagnostic_metrics_time
+         || diagnostic_now - diagnostic_metrics_time >= 500000))
+   {
+      unsigned n = (unsigned)MIN((uint64_t)MEASURE_FRAME_TIME_SAMPLES_COUNT,
+            video_st->frame_time_count);
+      if (diagnostic_metrics_count != video_st->frame_time_count || !diagnostic_metrics_time)
+         diagnostic_metrics = ra_frame_measure(video_st->frame_time_samples, n, diagnostic_scratch);
+      diagnostic_metrics_count = video_st->frame_time_count;
+      diagnostic_metrics_time = diagnostic_now;
+   }
+   if (!diagnostic_threaded && diagnostic_metrics.mean > 0)
+      stddev = diagnostic_metrics.sd / diagnostic_metrics.mean;
    frame_cache_peek(&cache_data, &cache_dims, &cache_pitch);
 
    video_info->osd_stat_params.x           = 0.001f;
@@ -11456,32 +11470,56 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
       bool have_ho = video_thread_get_handoff_stats(&ho);
 #endif
       size_t __len = video_driver_stat_appendf(video_st->stat_text, 0,
-            "CORE AV_INFO\n"
-            " Size:       %ux%u\n"
-            " -Base:      %ux%u\n"
-            " -Max:       %ux%u\n"
-            " Aspect:     %3.5f\n"
-            " FPS:        %3.4f\n"
-            " SampleRate: %.0f\n"
-            " -Format:    %s\n"
+            "CORE: %.4f fps / %.0f Hz\n",
+            av_info->timing.fps, av_info->timing.sample_rate);
+      if (!diagnostic_threaded && diagnostic_metrics.count >= 2)
+         __len = video_driver_stat_appendf(video_st->stat_text, __len,
+            "TIMING: %s (%s)\n"
+            " Mean/SD: %.3f/%.3f ms\n"
+            " Min/Max: %.3f/%.3f ms\n"
+            " P50/95/99: %.3f/%.3f/%.3f ms\n"
+            " Samples: %u Age: %.0f ms\n"
+            " Accept/Skip: %" PRIu64 "/%" PRIu64 "\n",
+            video_st->frame_time_from_display ? "Display" : "Loop",
+            settings->bools.video_frame_time_sample_gated ? "stable" : "legacy",
+            diagnostic_metrics.mean/1000., diagnostic_metrics.sd/1000.,
+            diagnostic_metrics.min/1000., diagnostic_metrics.max/1000.,
+            diagnostic_metrics.p50/1000.,diagnostic_metrics.p95/1000.,diagnostic_metrics.p99/1000.,
+            diagnostic_metrics.count,
+            video_st->diagnostic_last_sample > 0 ? (diagnostic_now-video_st->diagnostic_last_sample)/1000. : -1.,
+            video_st->diagnostic_samples_accepted,video_st->diagnostic_samples_excluded);
+      else
+         __len = video_driver_stat_appendf(video_st->stat_text, __len,
+            "TIMING: %s\n Samples: %u (skip %" PRIu64 ")\n",
+            diagnostic_threaded ? "threaded: unavailable" : "waiting for samples",
+            diagnostic_threaded ? 0u : (unsigned)MIN((uint64_t)MEASURE_FRAME_TIME_SAMPLES_COUNT,
+                  video_st->frame_time_count), video_st->diagnostic_samples_excluded);
+#ifdef ANDROID
+      if (ra_trace_active())
+      {
+         uint64_t now_ns = ra_trace_clock_ns();
+         if (ra_trace_latest_present_ns && now_ns >= ra_trace_latest_present_ns)
+            __len = video_driver_stat_appendf(video_st->stat_text, __len,
+                  "TRACE: %.0fs %u%% P:%" PRIu64 "/%.0fms\n",
+                  (now_ns-ra_trace_buf.start_ns)/1e9,
+                  (unsigned)(100*ra_trace_buf.count/ra_trace_buf.capacity),
+                  ra_trace_feedback_count, (now_ns-ra_trace_latest_present_ns)/1e6);
+         else
+            __len = video_driver_stat_appendf(video_st->stat_text, __len,
+                  "TRACE: %.0fs %u%% P:%s\n", (now_ns-ra_trace_buf.start_ns)/1e9,
+                  (unsigned)(100*ra_trace_buf.count/ra_trace_buf.capacity),
+                  ra_trace_timing_supported == 0 ? "n/a" : "waiting");
+      }
+#endif
+      __len = video_driver_stat_appendf(video_st->stat_text, __len,
             "VIDEO: %s %s\n"
             " Viewport:   %ux%u\n"
             " Scale:      %ux%u\n"
             " Scale X/Y:  %2.2f/%2.2f\n"
             " Refresh:  %7.2f hz\n"
             " FrameRate:%7.2f fps\n"
-            " FrameTime %s:%5.2f ms\n"
+            " PacePeriod: %5.2f ms\n"
             ,
-            VIDEO_SCALE_W(cache_dims),
-            VIDEO_SCALE_H(cache_dims),
-            av_info->geometry.base_width,
-            av_info->geometry.base_height,
-            av_info->geometry.max_width,
-            av_info->geometry.max_height,
-            av_info->geometry.aspect_ratio,
-            av_info->timing.fps,
-            av_info->timing.sample_rate,
-            (audio_st->stat_core_is_float) ? "FLOAT" : "INT16",
             video_ident ? video_ident : "n/a",
             pixel_format_name(video_st->pix_fmt),
             VIDEO_SCALE_W(video_info->dims),
@@ -11496,12 +11534,11 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
                   : (float)VIDEO_SCALE_H(cache_dims)),
             video_info->refresh_rate,
             (runloop_st->pace_period_usec) ? 1000000.0f / (double)runloop_st->pace_period_usec : 0,
-            video_st->frame_time_from_display ? "D" : "L",
             (runloop_st->pace_period_usec) ? runloop_st->pace_period_usec / 1000.0f : 0);
 
       /* Frame times are not sampled under threaded video, so there
        * is no deviation to show. */
-      if (!VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st))
+      if (!diagnostic_threaded && diagnostic_metrics.count >= 2)
          __len = video_driver_stat_appendf(video_st->stat_text, __len,
                " -Deviation:%6.2f %%\n", 100.0f * stddev);
 
@@ -11892,6 +11929,21 @@ static void video_driver_frame_present(const void *data, unsigned width,
          || runloop_st->core_run_time > runloop_st->core_runtime_last)
       runloop_st->core_run_time     = 0;
 
+   if (ra_trace_active())
+   {
+      unsigned state = 0;
+#ifdef HAVE_MENU
+      if (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE) state |= RA_TRACE_MENU;
+#endif
+      if (runloop_st->flags & RUNLOOP_FLAG_PAUSED) state |= RA_TRACE_PAUSED;
+      if (runloop_st->flags & RUNLOOP_FLAG_IDLE) state |= RA_TRACE_IDLE;
+      if (runloop_st->flags & RUNLOOP_FLAG_FASTMOTION) state |= RA_TRACE_FAST;
+      if (runloop_st->flags & RUNLOOP_FLAG_SLOWMOTION) state |= RA_TRACE_SLOW;
+      if (!runloop_content_loaded() || runloop_st->content_switching) state |= RA_TRACE_NO_CONTENT;
+      ra_trace_set_state(state);
+      ra_trace_mark(RA_TRACE_CALLBACK, video_st->frame_count, runloop_st->core_run_time);
+   }
+
    /* Publish the new cached frame metadata atomically under the
     * lifetime lock so concurrent off-thread readers (task workers
     * for screenshots / translation) see a consistent (data,
@@ -11918,6 +11970,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
 #ifdef HAVE_MENU
    menu_is_alive = (video_info.menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
 #endif
+
 
    /* Take target refresh rate as initial FPS value instead of 0.00 */
    if (!last_fps)
@@ -12061,125 +12114,100 @@ static void video_driver_frame_present(const void *data, unsigned width,
    /* Get the amount of frames per seconds. */
    if (video_st->frame_count)
    {
-      unsigned fps_update_interval              = video_info.fps_update_interval;
-      unsigned memory_update_interval           = video_info.memory_update_interval;
-      frame_time                                = new_time - fps_time;
-      fps_time                                  = new_time;
-
-      /* Measure the estimate from the display rather than the frame
-       * loop, when asked and when something can report it. The delta
-       * between consecutive reported presents is the display's period
-       * with the core's cadence and the loop's own jitter removed. Not
-       * under the threaded wrapper: the video thread owns the query
-       * there, and this thread's frame boundaries are not presents.
-       * A report that has not moved (compositor bypassed, driver
-       * cannot say yet) leaves the loop measurement in place. */
-      if (     settings->bools.video_frame_time_sample_from_display
+      unsigned fps_update_interval = video_info.fps_update_interval;
+      unsigned memory_update_interval = video_info.memory_update_interval;
+      retro_time_t sample = new_time - fps_time;
+      bool gated = settings->bools.video_frame_time_sample_gated;
+      bool want_display = settings->bools.video_frame_time_sample_from_display
             && !video_driver_thread_wrapper_active()
-            && video_st->poke
-            && video_st->poke->get_last_present_time)
-      {
-         retro_time_t present = video_st->poke->get_last_present_time(
-               video_st->data);
+            && video_st->poke && video_st->poke->get_last_present_time;
+      bool eligible = video_st->frame_count >= 8
+            && !video_info.input_driver_nonblock_state
+            && !(runloop_st->flags & (RUNLOOP_FLAG_PAUSED | RUNLOOP_FLAG_IDLE
+                  | RUNLOOP_FLAG_FASTMOTION | RUNLOOP_FLAG_SLOWMOTION))
+            && !menu_is_alive && !runloop_st->content_switching && runloop_content_loaded();
+      bool accepted = false;
+      bool ready = true;
+      bool same_source = true;
+      retro_time_t present = 0;
+      frame_time = (float)sample;
+      fps_time = new_time;
 
-         video_st->frame_time_from_display = false;
-         if (present > 0)
+      if (gated != video_st->diagnostic_previous_gated
+            || want_display != video_st->diagnostic_display_requested)
+      {
+         video_driver_monitor_reset();
+         video_st->diagnostic_previous_gated = gated;
+         video_st->diagnostic_display_requested = want_display;
+         video_st->diagnostic_display_seen = false;
+         video_st->diagnostic_previous_display = false;
+      }
+      if (want_display)
+         present = video_st->poke->get_last_present_time(video_st->data);
+      video_st->frame_time_from_display = false;
+      if (gated && want_display && (video_st->diagnostic_display_seen || present > 0))
+      {
+         /* Once the selected driver reports display timestamps, do not mix
+          * fallback loop intervals into its statistics. A missing report
+          * is not a frame-time sample. Rebase at every state boundary. */
+         if (!video_st->diagnostic_display_seen)
          {
-            if (     video_st->last_present_time > 0
-                  && present > video_st->last_present_time)
-            {
-               frame_time = present - video_st->last_present_time;
-               video_st->frame_time_from_display = true;
-            }
-            video_st->last_present_time = present;
+            video_driver_monitor_reset();
+            video_st->diagnostic_display_seen = true;
          }
+         video_st->frame_time_from_display = true;
+         ready = present > 0 && video_st->last_present_time > 0
+               && present > video_st->last_present_time;
+         if (ready)
+         {
+            sample = present - video_st->last_present_time;
+            frame_time = (float)sample;
+         }
+         if (!eligible) video_st->last_present_time = 0;
+         else if (present > 0) video_st->last_present_time = present;
+      }
+      else if (want_display && present > 0)
+      {
+         /* Legacy measurement mode retains its original fallback behavior. */
+         if (video_st->last_present_time > 0 && present > video_st->last_present_time)
+         {
+            sample = present - video_st->last_present_time;
+            frame_time = (float)sample;
+            video_st->frame_time_from_display = true;
+         }
+         video_st->last_present_time = present;
+      }
+      else if (!want_display)
+         video_st->last_present_time = 0;
+
+      same_source = video_st->diagnostic_previous_display == video_st->frame_time_from_display;
+      video_st->diagnostic_previous_display = video_st->frame_time_from_display;
+      if (gated)
+      {
+         /* All positive gameplay intervals are valid, including stalls.
+          * After menu/pause/startup/driver changes, first callback rebases. */
+         if (!eligible || ready || !video_st->diagnostic_baseline_valid)
+            accepted = ra_frame_interval_accept(&video_st->diagnostic_baseline_valid,
+                  eligible, same_source, ready ? sample : 0) != 0;
       }
       else
       {
-         video_st->last_present_time       = 0;
-         video_st->frame_time_from_display = false;
+         if (video_info.input_driver_nonblock_state || video_st->frame_count < 8)
+            sample = video_info.frame_time_target;
+         accepted = sample > 0;
+         video_st->diagnostic_baseline_valid = 0;
       }
-
-      /* Frame-time sampling.  Two modes:
-       *
-       *   1. Legacy (default; video_frame_time_sample_gated == false):
-       *      sample every frame, substituting frame_time_target for
-       *      fast-forward and startup frames.  This is the historical
-       *      behaviour the reset toggles (Reset After Save State / Load
-       *      State / Fast-Forward) were designed around -- the buffer
-       *      accumulates contamination from menu sleep, blocking I/O,
-       *      pause transitions, etc., and the toggles offer one-shot
-       *      drains for known contaminators.
-       *
-       *   2. Gated (opt-in; video_frame_time_sample_gated == true):
-       *      skip the write entirely when we're not in a steady-state
-       *      that the buffer is supposed to be measuring.  The ring
-       *      retains its last N clean samples; samples taken during
-       *      menu, pause, fast-forward, or with frame_time outside a
-       *      sanity envelope are not written and frame_time_count is
-       *      not advanced.  The reset toggles become redundant under
-       *      this mode since contamination never enters the buffer.
-       *
-       * Both modes still record the dropped-frame counter below
-       * (separate from the rate-estimation buffer).
-       */
-      if (settings->bools.video_frame_time_sample_gated)
+      if (accepted)
       {
-         /* The clean-sample predicate.  Inline rather than factored
-          * out so all conditions are visible in one place. */
-         bool sample_clean    = true;
-         retro_time_t expected_us = (retro_time_t)video_info.frame_time_target;
-
-         /* Startup warmup (same threshold the legacy path uses for
-          * its substitution; here we just skip instead of substituting). */
-         if (video_st->frame_count < 8)
-            sample_clean      = false;
-         /* Fast-forward / rewind: deltas are tiny and meaningless
-          * for refresh estimation. */
-         else if (video_info.input_driver_nonblock_state)
-            sample_clean      = false;
-         /* Paused: no new core advancement, only menu/cached_frame
-          * replays. */
-         else if (runloop_st->flags & RUNLOOP_FLAG_PAUSED)
-            sample_clean      = false;
-         /* Menu with libretro paused: only menu replays are firing,
-          * pace reflects menu throttle (sleep / vsync), not core.
-          * Menu with content actively running behind it (overlay-
-          * menu, menu_pause_libretro == false) is still a valid
-          * sample of core cadence and is allowed through. */
-         else if (    menu_is_alive
-                  &&  settings->bools.menu_pause_libretro)
-            sample_clean      = false;
-         /* Sanity envelope on the delta itself: reject anything
-          * obviously outside steady-state.  Catches blocking I/O
-          * gaps (save/load state, content boot, shader compile)
-          * that don't have a per-frame flag we can check. */
-         else if (expected_us > 0
-                  && (   frame_time > expected_us * 2
-                      || frame_time < expected_us / 2))
-            sample_clean      = false;
-
-         if (sample_clean)
-         {
-            unsigned write_index                      = video_st->frame_time_count++
-                                                     & (MEASURE_FRAME_TIME_SAMPLES_COUNT - 1);
-            video_st->frame_time_samples[write_index] = frame_time;
-         }
-         /* else: skip the write, don't advance count.  Ring keeps
-          * its last N clean samples; statistics computed over them
-          * remain meaningful even though the loop has been doing
-          * other things since. */
+         unsigned write_index = video_st->frame_time_count++ & (MEASURE_FRAME_TIME_SAMPLES_COUNT - 1);
+         video_st->frame_time_samples[write_index] = sample;
+         video_st->diagnostic_last_sample = new_time;
+         video_st->diagnostic_samples_accepted++;
       }
       else
-      {
-         /* Legacy path -- unchanged from pre-gating behaviour. */
-         unsigned write_index                      = video_st->frame_time_count++
-                                                  & (MEASURE_FRAME_TIME_SAMPLES_COUNT - 1);
-         /* Don't let fast-forward frame times and startup hiccups to skew the stats */
-         video_st->frame_time_samples[write_index] = (  video_info.input_driver_nonblock_state
-                                                     || video_st->frame_count < 8)
-                                                      ? video_info.frame_time_target : frame_time;
-      }
+         video_st->diagnostic_samples_excluded++;
+      ra_trace_mark(RA_TRACE_SAMPLE, (accepted ? 1u : 0u)
+            | (video_st->frame_time_from_display ? 2u : 0u), ready ? sample : -1);
 
       /* Try to count dropped frames */
       if (     video_st->frame_count > 8
@@ -12547,8 +12575,12 @@ static void video_driver_frame_present(const void *data, unsigned width,
    }
 
    if (render_frame && video_info.statistics_show)
+   {
+      ra_trace_mark(RA_TRACE_HUD_BEGIN, 0, 0);
       video_driver_frame_statistics(video_st, runloop_st, settings,
             &video_info, rotation, menu_is_alive);
+      ra_trace_mark(RA_TRACE_HUD_END, 0, 0);
+   }
 
    if (video_info.scanline_sync && !video_info.input_driver_nonblock_state)
       video_driver_scanline_before_frame(video_st,
@@ -12620,6 +12652,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
                &convert_pitch, true);
          pitch = convert_pitch;
       }
+      ra_trace_mark(RA_TRACE_RENDER_BEGIN, video_st->frame_count, 0);
       if (frame_cb(
                video_st->data, data, dims,
                video_st->frame_count, (unsigned)pitch,
@@ -12635,6 +12668,8 @@ static void video_driver_frame_present(const void *data, unsigned width,
          video_st->main_flags |=  VIDEO_FLAG_ACTIVE;
       else
          video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
+      ra_trace_mark(RA_TRACE_RENDER_END, video_st->frame_count,
+            (video_st->main_flags & VIDEO_FLAG_ACTIVE) != 0);
 
       if (convert_lent)
          retro_atomic_store_release_size(&video_st->frame_cache_keeper, 0);

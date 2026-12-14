@@ -258,6 +258,7 @@
 #include "version_git.h"
 
 #include "retroarch.h"
+#include "diagnostics/ra_trace.h"
 #ifdef HAVE_FFMPEG
 #include "cores/internal_cores.h"
 #endif
@@ -4400,6 +4401,7 @@ bool command_event(enum event_command cmd, void *data)
 #endif
       case CMD_EVENT_LOAD_STATE:
          {
+            video_driver_diag_boundary();
 #ifdef HAVE_CHEEVOS
             if (rcheevos_hardcore_active())
             {
@@ -4432,6 +4434,7 @@ bool command_event(enum event_command cmd, void *data)
       case CMD_EVENT_UNDO_LOAD_STATE:
       case CMD_EVENT_UNDO_SAVE_STATE:
       case CMD_EVENT_LOAD_STATE_FROM_RAM:
+         video_driver_diag_boundary();
          if (core_session_states_refused())
             return false;
          if (!command_event_main_state(cmd))
@@ -4476,6 +4479,7 @@ bool command_event(enum event_command cmd, void *data)
          }
          break;
       case CMD_EVENT_MENU_TOGGLE:
+         video_driver_diag_boundary();
 #ifdef HAVE_MENU
          if (menu_st->flags & MENU_ST_FLAG_ALIVE)
          {
@@ -4634,6 +4638,7 @@ bool command_event(enum event_command cmd, void *data)
          {
             int  prev_slot = settings->ints.state_slot;
             bool advanced  = false;
+            video_driver_diag_boundary();
             if (core_session_states_refused())
                return false;
             if (settings->bools.savestate_auto_index)
@@ -5959,6 +5964,7 @@ bool command_event(enum event_command cmd, void *data)
          }
          break;
       case CMD_EVENT_PAUSE_TOGGLE:
+         video_driver_diag_boundary();
          {
             bool paused          = (runloop_st->flags & RUNLOOP_FLAG_PAUSED) ? true : false;
 #ifdef HAVE_ACCESSIBILITY
@@ -6002,6 +6008,7 @@ bool command_event(enum event_command cmd, void *data)
          }
          break;
       case CMD_EVENT_UNPAUSE:
+         video_driver_diag_boundary();
 #ifdef HAVE_NETWORKING
          if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ALLOW_PAUSE, NULL))
             break;
@@ -6010,6 +6017,7 @@ bool command_event(enum event_command cmd, void *data)
          runloop_pause_checks();
          break;
       case CMD_EVENT_PAUSE:
+         video_driver_diag_boundary();
          /* Allow pausing only when there is an active core. */
          if (!(runloop_st->flags & RUNLOOP_FLAG_CORE_RUNNING))
             break;
@@ -11514,6 +11522,10 @@ static bool retroarch_main_quit_begin(void)
    bool config_save_on_exit      = settings->bools.config_save_on_exit;
 #endif
 
+#ifdef ANDROID
+   settings->bools.diagnostic_trace_recording = false;
+   ra_trace_finish();
+#endif
    /* Let the desktop companion snapshot its window/dock layout into
     * settings_t before the config is written below; its own
     * deinit runs only after the run loop has left, too late. */

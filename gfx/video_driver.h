@@ -1968,6 +1968,14 @@ typedef struct
    struct retro_system_av_info av_info; /* double alignment */
    retro_time_t frame_time_samples[MEASURE_FRAME_TIME_SAMPLES_COUNT];
    uint64_t frame_time_count;
+   uint64_t diagnostic_samples_accepted;
+   uint64_t diagnostic_samples_excluded;
+   retro_time_t diagnostic_last_sample;
+   int diagnostic_baseline_valid;
+   bool diagnostic_previous_display;
+   bool diagnostic_display_seen;
+   bool diagnostic_display_requested;
+   bool diagnostic_previous_gated;
    uint64_t frame_count;
    /* See video_frame_info_t::swap_count. */
    uint64_t swap_count;
@@ -2533,6 +2541,7 @@ bool video_driver_get_next_video_out(void);
 bool video_driver_get_prev_video_out(void);
 
 void video_driver_monitor_reset(void);
+void video_driver_diag_boundary(void);
 
 void video_driver_set_aspect_ratio(void);
 

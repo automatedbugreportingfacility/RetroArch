@@ -139,6 +139,7 @@ bool android_get_vfs_authorized_locations(
 
 #include "runtime_file.h"
 #include "runloop.h"
+#include "diagnostics/ra_trace.h"
 #include "core_instance.h"
 #include "core_session.h"
 #include "core_session_bus.h"
@@ -5884,6 +5885,7 @@ uint32_t runloop_get_flags(void)
  * paused and idle while it is away. */
 void runloop_set_platform_paused(bool paused)
 {
+   video_driver_diag_boundary();
    if (paused)
       runloop_state.flags |=  (RUNLOOP_FLAG_PAUSED | RUNLOOP_FLAG_IDLE);
    else
@@ -10795,6 +10797,21 @@ static void runloop_gpu_device_lost(runloop_state_t *runloop_st)
    command_event(CMD_EVENT_REINIT, &reinit_flags);
 }
 
+/* Keep trace state separate from pacing state. This is diagnostic only. */
+static unsigned runloop_diagnostic_state(runloop_state_t *r)
+{
+   unsigned state = 0;
+#ifdef HAVE_MENU
+   if (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE) state |= RA_TRACE_MENU;
+#endif
+   if (r->flags & RUNLOOP_FLAG_PAUSED) state |= RA_TRACE_PAUSED;
+   if (r->flags & RUNLOOP_FLAG_IDLE) state |= RA_TRACE_IDLE;
+   if (r->flags & RUNLOOP_FLAG_FASTMOTION) state |= RA_TRACE_FAST;
+   if (r->flags & RUNLOOP_FLAG_SLOWMOTION) state |= RA_TRACE_SLOW;
+   if (!runloop_content_loaded() || r->content_switching) state |= RA_TRACE_NO_CONTENT;
+   return state;
+}
+
 int runloop_iterate(void)
 {
    retro_time_t pace_limit_min;
@@ -10810,6 +10827,7 @@ int runloop_iterate(void)
    runloop_state_t *runloop_st            = &runloop_state;
    bool vrr_runloop_enable                = settings->bools.vrr_runloop_enable;
    retro_time_t current_time;
+   enum runloop_state_enum diagnostic_iteration_state;
 
 #ifdef HAVE_NETWORKING
    bool netplay_is_enabled                = netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_ENABLED, NULL);
@@ -10836,10 +10854,15 @@ int runloop_iterate(void)
     * the core's start, the frame's time and the iteration's end are
     * this moved on by the counter (RUNLOOP_NOW), and the pair tells the
     * counter's rate where the platform does not state it */
+   ra_trace_control(&settings->bools.diagnostic_trace_recording,
+         video_driver_thread_wrapper_active());
    current_time               = cpu_features_get_time_usec();
    runloop_st->iter_mark      = CPU_FEATURES_MARK_WITH(current_time);
    runloop_st->iter_time      = current_time;
    cpu_features_perf_calibrate(current_time);
+   ra_trace_set_state(runloop_diagnostic_state(runloop_st));
+   if (runloop_diagnostic_state(runloop_st))
+      video_driver_diag_boundary();
 
    recording_gpu_poll();
    runloop_msg_queue_drain_deferred();
@@ -11039,12 +11062,17 @@ int runloop_iterate(void)
       core_session_close_failed();
 #endif
 
-   switch ((enum runloop_state_enum)runloop_check_state(
+   diagnostic_iteration_state = (enum runloop_state_enum)runloop_check_state(
             input_st, audio_st, video_st,
             uico_st,
             ((retroarch_get_flags() & RARCH_FLAGS_ERR_ON_INIT) > 0),
             settings, current_time, netplay_allow_pause,
-            netplay_allow_timeskip))
+            netplay_allow_timeskip);
+   ra_trace_set_state(runloop_diagnostic_state(runloop_st)
+         | (diagnostic_iteration_state != RUNLOOP_STATE_ITERATE ? RA_TRACE_OTHER : 0));
+   if (diagnostic_iteration_state != RUNLOOP_STATE_ITERATE || runloop_st->content_switching)
+      video_driver_diag_boundary();
+   switch (diagnostic_iteration_state)
    {
       case RUNLOOP_STATE_QUIT:
          runloop_st->frame_limit_anchor_ns = 0;
@@ -11224,6 +11252,8 @@ int runloop_iterate(void)
 
    /* Measure the time between core_run() and video_driver_frame() */
    runloop_st->core_run_time = RUNLOOP_NOW(runloop_st, CPU_FEATURES_MARK());
+   ra_trace_set_state(runloop_diagnostic_state(runloop_st));
+   ra_trace_mark(RA_TRACE_CORE_BEGIN, 0, 0);
    /* Whether this frame is presented, before the core makes it: a core
     * that asks (GET_AUDIO_VIDEO_ENABLE) need not render a frame that
     * fast-forward drops */
@@ -11266,6 +11296,7 @@ int runloop_iterate(void)
 #endif
          frame_advanced = core_run();
    }
+   ra_trace_mark(RA_TRACE_CORE_END, 0, frame_advanced);
 
 #ifdef HAVE_REWIND
    /* A push the preemptive frames did not get to take */
@@ -11517,6 +11548,7 @@ end:
                end_frame_time);
          if (to_sleep_us > 0)
          {
+            ra_trace_mark(RA_TRACE_TIMER_BEGIN, 0, to_sleep_us);
 #if defined(__EMSCRIPTEN__) && !defined(EMSCRIPTEN_ASYNCIFY) && !defined(PROXY_TO_PTHREAD)
             /* Emscripten paces through a deferred main loop timeout
              * that is expressed in whole milliseconds, so it cannot
@@ -11572,6 +11604,9 @@ end:
                now = cpu_features_get_time_usec();
             }
 #endif
+            if (ra_trace_active())
+               ra_trace_mark(RA_TRACE_TIMER_END, 0,
+                     cpu_features_get_time_usec() - runloop_st->frame_limit_anchor_ns/1000);
             return 1;
          }
 

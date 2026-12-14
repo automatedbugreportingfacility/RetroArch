@@ -59,6 +59,7 @@
 #endif
 
 #include "../common/vulkan_common.h"
+#include "../../diagnostics/ra_trace.h"
 #include "../common/vulkan_surface_format.h"
 #include "../common/spirv_shaders.h"
 #ifdef HAVE_VAAPI
@@ -17427,7 +17428,9 @@ static bool vulkan_frame(void *data, const void *frame,
       VkFence capture_fence = pyrowave_fence;
       if (capture_fence) fence = capture_fence;
 #endif
+      ra_trace_mark(RA_TRACE_SUBMIT_BEGIN, frame_index, 0);
       result = vkQueueSubmit(vk->context->queue, 1, &submit_info, fence);
+      ra_trace_mark(RA_TRACE_SUBMIT_END, frame_index, result);
 #ifdef HAVE_RECORD_PYROWAVE_VULKAN
       if (video_info->recording_pyrowave)
       {
@@ -17525,7 +17528,9 @@ static bool vulkan_frame(void *data, const void *frame,
        * vulkan_get_last_present_sync() */
       retro_perf_tick_t c0 = cpu_features_get_perf_counter();
       retro_perf_tick_t c1, c2;
+      ra_trace_mark(RA_TRACE_FENCE_BEGIN, frame_index, 0);
       vulkan_await_frame_before_present(vk, frame_index);
+      ra_trace_mark(RA_TRACE_FENCE_END, frame_index, 0);
       c1 = cpu_features_get_perf_counter();
       vk->ctx_driver->swap_buffers(vk->ctx_data);
       c2 = cpu_features_get_perf_counter();

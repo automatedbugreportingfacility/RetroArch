@@ -1,0 +1,1718 @@
+diff --git a/config.def.h b/config.def.h
+index ba7550c..1c82035 100644
+--- a/config.def.h
++++ b/config.def.h
+@@ -471,20 +471,11 @@
+ #define MAXIMUM_FRAME_DELAY 99
+ #define DEFAULT_FRAME_DELAY_AUTO false
+ 
+-/* When true, the frame-time ring buffer that backs the "Estimated
+- * Screen Refresh Rate" diagnostic + the AUTO-apply menu action is
+- * sampled only when the runloop is in a "clean" steady state
+- * (content running, not paused, not in fast-forward, not in
+- * menu-with-paused-libretro, frame time within a sanity envelope
+- * around the expected period).
+- *
+- * Disabled by default to preserve the existing measurement
+- * behaviour and the reset toggles that depend on it.  When
+- * enabled, the deviation in the diagnostic readout becomes a real
+- * signal again (the polluting samples from sleep / menu / save /
+- * load never enter the buffer in the first place), at the cost
+- * of slower convergence after content load. */
+-#define DEFAULT_FRAME_TIME_SAMPLE_GATED false
++/* Diagnostic build: measure intervals between consecutive gameplay callbacks.
++ * Menu, pause, fast-forward, slow-motion and driver transitions rebase the
++ * timestamp; all positive intervals in normal gameplay are retained.
++ * The legacy mode is still available for comparison. */
++#define DEFAULT_FRAME_TIME_SAMPLE_GATED true
+ 
+ /* Measure the refresh-rate estimate from the display's reported present
+  * times rather than the frame loop. Off: the estimate keeps measuring
+diff --git a/configuration.h b/configuration.h
+index 6bca031..605c255 100644
+--- a/configuration.h
++++ b/configuration.h
+@@ -756,6 +756,7 @@ typedef struct settings
+       bool video_force_aspect;
+       bool video_frame_delay_auto;
+       bool video_frame_time_sample_gated;
++      bool diagnostic_trace_recording;
+       bool video_frame_time_sample_from_display;
+       bool video_crop_overscan;
+       bool video_aspect_ratio_auto;
+diff --git a/diagnostics/README.md b/diagnostics/README.md
+new file mode 100644
+index 0000000..edca675
+--- /dev/null
++++ b/diagnostics/README.md
+@@ -0,0 +1,61 @@
++# RetroArch diagnostic build v1
++
++Base: `493eec70e85c48d06cea7825edbb5b02dc0dbf5a` (the supplied fork archive).
++
++The 85% CPU capacity threshold and `com.retroarch.aarch64.test` application ID are unchanged. No audio recovery changes, no intentional change to rendering or timer scheduling. The existing estimator ring is also used by optional adaptive timing features; leave Automatic Frame Delay disabled for controlled captures. This is an experimental diagnostic branch, not an upstream-ready general-purpose patch.
++
++## Build and use
++
++Apply `retroarch-diagnostic.patch` at the root of a clean clone of the supplied fork. It is an ordinary Git unified patch with new files included. Verify the base revision, then `git apply --check` and `git apply`. Commit to a new branch. The existing `CI Android` workflow supports manual dispatch on that branch. Download `phoenix-aarch64-debug.apk` from the `retroarch-android-<SHA>` artifact. If updating an existing APK, Android requires the same signing key; do not uninstall the existing test app without backing up its data. The separate official app is not modified.
++
++On the phone, enable **Show Advanced Settings** and **Display Statistics**. Set **Settings > Video > Threading > Threaded Video Pipeline** to OFF. Use the same Vulkan/AAudio configuration as previous tests. Disable Automatic Frame Delay, BFI, shader subframes, run-ahead, preemptive frames, and recording/streaming for the initial test. In **Settings > Frame Throttle > Frame Time Counter**, set **Sample Frame Time Only In Stable State** ON and **Diagnostic Trace Recording** ON. Keep **Sample Frame Time From The Display** OFF (if present in the UI); the trace independently queries display feedback. Resume the same PAL scene. Play for 3–5 minutes, then open the same submenu and switch Diagnostic Trace Recording OFF. Wait for the Android toast confirming the ZIP was saved, before quitting or starting another recording. Upload the ZIP from `Download/RetroArch-Diagnostics/` through the browser file picker. Record a separate capture for each configuration. Do not save while the trace toggle is ON; a persisted ON is cleared at runloop startup anyway.
++
++The capture automatically stops and exports near capacity (524,288 event records, 20 MiB on the target ABI). A recording lasts a variable amount of time, depending on number of events. A normal app quit attempts best-effort export, but Android may terminate the process before the Java worker finishes; explicitly stop the recorder instead. A forced kill can lose a RAM-only trace. If native staging fails, the trace is retained in RAM and switching ON retries export rather than overwriting it. If the Java export fails, files remain in private cache; use ADB/run-as only if recovery is needed. A success toast means the MediaStore entry was published. API 29+ is required for public Downloads export.
++
++The current HUD replaces CORE AV_INFO with core nominal FPS/sample rate, measured mean/SD, min/max, P50/P95/P99, sample count and age, lifetime accepted/excluded counts, and recording status. Percentiles use nearest rank; SD uses sample variance. The cache refreshes at most twice per second. Counts are lifetime since process initialization while the ring count is since its last reset (at most 2048). `P:<count>/<age>ms` in TRACE is presentation feedback records received and time since the newest actual presentation, not panel optical measurements or unique emulated-frame count. If unsupported, `P:n/a`; if no feedback yet, `P:waiting`. The separate original audio and core latency HUD fields are retained. Screen layout has not been verified on the phone.
++
++## Trace schema (v1)
++
++One ZIP contains `metadata.json` and `trace.csv`. The unified event stream is intentionally used rather than multiple files so each event shares one monotonic clock and iteration ID. It contains only numeric measurements plus allowlisted configuration fields, no content filenames, paths, account/device IDs or unrelated system logs. Configuration metadata is captured at recording start (keep settings fixed during a capture). `base_commit` identifies the input revision, not the new commit that GitHub will assign after applying the patch.
++
++CSV columns: `time_ns,iteration,event,state,id,value`. `time_ns` is elapsed nanoseconds since the capture began, measured with CLOCK_MONOTONIC. `iteration` identifies a runloop iteration (not always a unique content frame). `state` is a bit mask: 1 menu, 2 paused, 4 fast-forward, 8 idle/background, 16 no content/loading, 32 slow motion, 64 other non-iterate state. Zero means normal gameplay. `id` and `value` meanings depend on the event below. A begin/end pair measures **CPU-side elapsed time**, not GPU execution time. All timing feedback is software-reported. Do not infer dropped unique core frames from missing presentation feedback.
++
++| Event | Name | ID | Value |
++|---:|---|---|---|
++| 1 | State change | 0 | New state bitmask |
++| 2 | Core begin | 0 | 0 |
++| 3 | Core end | 0 | Whether core advanced |
++| 4 | Video callback | Video frame count | Existing core latency in us (0 if unavailable) |
++| 5 | Ring sample decision | bit 0 accepted, bit 1 display source | Interval in us, -1 if unavailable |
++| 6,7 | Driver render begin/end | Video frame count | End: driver active |
++| 8,9 | Timer begin/end | 0 | Begin: requested wait us; end: actual lateness vs deadline us |
++| 10,11 | Android Vulkan acquire pipeline begin/end | 0 | End: acquired image flag |
++| 12,13 | Primary normal Vulkan submit begin/end | Swapchain image index | End: VkResult |
++| 14,15 | vkQueuePresentKHR begin/end | Packed generation/presentID, 0 if unavailable | Begin: image index; end: VkResult |
++| 16 | Actual presentation feedback | Packed generation/presentID | Actual present time relative to trace start ns |
++| 17 | Earliest presentation feedback | Packed generation/presentID | Earliest present time relative to trace start ns |
++| 18 | Desired presentation feedback | Packed generation/presentID | Desired time relative to start ns, -1 for ASAP |
++| 19 | Presentation margin | Packed generation/presentID | Vulkan presentMargin ns |
++| 20 | Swapchain invalidated | Old generation | 0 |
++| 21 | Display timing support | 0 | 1 supported, 0 unavailable |
++| 22,23 | Feedback query begin/end | End: VkResult if nonnegative | Begin: capacity; end: returned count or negative VkResult |
++| 24,25 | Fence/await-frame begin/end | Image index | 0 |
++| 26 | Baseline invalidated | 0 | 0 |
++| 27 | Trace stop | 0 | 0 |
++| 28,29 | HUD calculation begin/end | 0 | 0 |
++
++For Vulkan feedback, `time_ns` is when RetroArch read the feedback; `value` is the actual/desired/earliest presentation timestamp, where applicable. Use the latter for presentation cadence. Match by packed ID (high 32 bits: swapchain generation, low 32 bits: VK_GOOGLE_display_timing presentID), not feedback retrieval iteration. Ignore earlier-than-capture feedback when calculating capture stats. There can be unmatched records near capture start/stop and swapchain rebuilds. Actual presentation timing uses the existing Vulkan extension; unavailable feedback is explicitly indicated, not replaced with callback timestamps. When loop sampling is selected, the query runs every fourth present after the acquisition stage. If display sampling is selected instead, the existing query is instrumented rather than double-consumed. Do not combine independent time series with the HUD's optional display estimator (which only takes the latest returned timestamp).
++
++Core begin/end includes everything executed during `core_run`/run-ahead, including synchronous video/audio callbacks. Callback latency is the existing RetroArch metric. Vulkan submit and present markers time host calls, not GPU work, and Android acquire markers include the surrounding acquisition/wait logic. Only the normal single-window unthreaded Vulkan path is intended for this experiment; other renderer/recording/XR/multiwindow paths are not comprehensively instrumented. Worker-thread audio/GPU timing and CPU-frequency traces are not included. Ordered actual presentation timestamps require extension support; otherwise repeat the SurfaceFlinger timestats capture if needed. No claim is made that every async save/load operation has an explicit boundary; menu/pause/lifecycle transitions and explicit state commands do.
++
++## Local checks
++
++```sh
++cc -std=c99 -O2 -Wall -Wextra -Werror -Ilibretro-common/include diagnostics/test_diag.c -lm -o /tmp/test_diag
++/tmp/test_diag
++clang -std=c99 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror -Ilibretro-common/include diagnostics/test_diag.c -lm -o /tmp/test_diag_san
++/tmp/test_diag_san
++python3 tools/settings_check.py unity
++```
++
++Host syntax checks of the edited C files (including Vulkan desktop branches) and a JNI bridge syntax check using real RetroArch types and a mocked Android activity handle were performed. These do not replace an NDK/Gradle build. No Android APK or device test is claimed. Verify CI compiles, then verify the menu, HUD, trace export, and actual timing support on the device. For the observer effect, compare a short HUD-on trace against a HUD-off trace using identical settings.
+diff --git a/diagnostics/ra_frame_metrics.h b/diagnostics/ra_frame_metrics.h
+new file mode 100644
+index 0000000..5e2837b
+--- /dev/null
++++ b/diagnostics/ra_frame_metrics.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#ifndef RA_FRAME_METRICS_H
++#define RA_FRAME_METRICS_H
++#include <stdint.h>
++#include <retro_inline.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <math.h>
++
++/* A baseline is valid only between consecutive eligible callbacks of the
++ * same timing source. No duration-based outlier rejection. */
++static INLINE int ra_frame_interval_accept(int *baseline_valid,
++      int eligible, int same_source, int64_t interval_us)
++{
++   int accepted = *baseline_valid && eligible && same_source && interval_us > 0;
++   *baseline_valid = eligible;
++   return accepted;
++}
++
++typedef struct ra_frame_metrics
++{
++   unsigned count;
++   double mean, sd, min, p50, p95, p99, max;
++} ra_frame_metrics_t;
++
++static INLINE int ra_frame_compare(const void *a, const void *b)
++{
++   int64_t x = *(const int64_t*)a, y = *(const int64_t*)b;
++   return (x > y) - (x < y);
++}
++
++/* Microsecond units; sample standard deviation, nearest-rank percentiles.
++ * scratch is a caller-owned buffer of n elements, NULL for mean/SD only. */
++static INLINE ra_frame_metrics_t ra_frame_measure(const int64_t *samples,
++      unsigned n, int64_t *scratch)
++{
++   ra_frame_metrics_t m = {0, 0, 0, 0, 0, 0, 0, 0};
++   unsigned i;
++   double m2 = 0;
++   m.count = n;
++   for (i = 0; i < n; i++)
++   {
++      double x = (double)samples[i];
++      double delta = x - m.mean;
++      m.mean += delta / (i + 1);
++      m2 += delta * (x - m.mean);
++      if (!i || x < m.min) m.min = x;
++      if (!i || x > m.max) m.max = x;
++      if (scratch) scratch[i] = samples[i];
++   }
++   if (n > 1 && m2 > 0) m.sd = sqrt(m2 / (n - 1));
++   if (n && scratch)
++   {
++      qsort(scratch, n, sizeof(*scratch), ra_frame_compare);
++      m.p50 = (double)scratch[(n * 50u + 99u) / 100u - 1];
++      m.p95 = (double)scratch[(n * 95u + 99u) / 100u - 1];
++      m.p99 = (double)scratch[(n * 99u + 99u) / 100u - 1];
++   }
++   return m;
++}
++#endif
+diff --git a/diagnostics/ra_trace.h b/diagnostics/ra_trace.h
+new file mode 100644
+index 0000000..7e18a80
+--- /dev/null
++++ b/diagnostics/ra_trace.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#ifndef RA_TRACE_H
++#define RA_TRACE_H
++#include <stdint.h>
++#include <boolean.h>
++
++enum ra_trace_event_type {
++   RA_TRACE_STATE=1, RA_TRACE_CORE_BEGIN, RA_TRACE_CORE_END,
++   RA_TRACE_CALLBACK, RA_TRACE_SAMPLE, RA_TRACE_RENDER_BEGIN,
++   RA_TRACE_RENDER_END, RA_TRACE_TIMER_BEGIN, RA_TRACE_TIMER_END,
++   RA_TRACE_ACQUIRE_BEGIN, RA_TRACE_ACQUIRE_END, RA_TRACE_SUBMIT_BEGIN,
++   RA_TRACE_SUBMIT_END, RA_TRACE_PRESENT_BEGIN, RA_TRACE_PRESENT_END,
++   RA_TRACE_PRESENT_FEEDBACK, RA_TRACE_PRESENT_EARLIEST,
++   RA_TRACE_PRESENT_DESIRED, RA_TRACE_PRESENT_MARGIN,
++   RA_TRACE_SWAPCHAIN, RA_TRACE_TIMING_SUPPORT, RA_TRACE_QUERY_BEGIN,
++   RA_TRACE_QUERY_END, RA_TRACE_FENCE_BEGIN, RA_TRACE_FENCE_END,
++   RA_TRACE_BOUNDARY, RA_TRACE_STOP, RA_TRACE_HUD_BEGIN, RA_TRACE_HUD_END
++};
++enum ra_trace_state_bits {
++   RA_TRACE_MENU=1, RA_TRACE_PAUSED=2, RA_TRACE_FAST=4,
++   RA_TRACE_IDLE=8, RA_TRACE_NO_CONTENT=16, RA_TRACE_SLOW=32,
++   RA_TRACE_OTHER=64
++};
++#ifdef ANDROID
++/* These functions are inert off the owning runloop thread. */
++void ra_trace_control(bool *enable, bool threaded);
++void ra_trace_set_state(unsigned state);
++void ra_trace_mark(unsigned type, uint64_t id, int64_t value);
++bool ra_trace_active(void);
++uint64_t ra_trace_present_id(uint32_t id);
++void ra_trace_swapchain_reset(void);
++void ra_trace_feedback(unsigned type, uint64_t id, uint64_t absolute_ns);
++void ra_trace_finish(void);
++#else
++#define ra_trace_control(enable, threaded) ((void)0)
++#define ra_trace_set_state(state) ((void)0)
++#define ra_trace_mark(type, id, value) ((void)0)
++#define ra_trace_active() (false)
++#define ra_trace_present_id(id) (0)
++#define ra_trace_swapchain_reset() ((void)0)
++#define ra_trace_feedback(type, id, absolute_ns) ((void)0)
++#define ra_trace_finish() ((void)0)
++#endif
++#endif
+diff --git a/diagnostics/ra_trace_android.inc b/diagnostics/ra_trace_android.inc
+new file mode 100644
+index 0000000..9ca6eda
+--- /dev/null
++++ b/diagnostics/ra_trace_android.inc
+@@ -0,0 +1,228 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#include "ra_trace_buffer.h"
++#include <time.h>
++#include <unistd.h>
++#include "../frontend/drivers/platform_unix.h"
++#include "../version_git.h"
++
++static __thread int ra_trace_owner;
++static ra_trace_buffer_t ra_trace_buf;
++static bool ra_trace_recording;
++static unsigned ra_trace_state = RA_TRACE_NO_CONTENT;
++static uint64_t ra_trace_iteration;
++static uint64_t ra_trace_stop_ns;
++static uint32_t ra_trace_generation = 1;
++static int ra_trace_timing_supported = -1;
++static uint64_t ra_trace_feedback_count;
++static uint64_t ra_trace_latest_present_ns;
++static char ra_trace_start_metadata[1024];
++
++static uint64_t ra_trace_clock_ns(void)
++{
++   struct timespec ts;
++   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
++   return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
++}
++bool ra_trace_active(void)
++{
++   /* Short circuit before touching main-thread-owned data. */
++   return ra_trace_owner && ra_trace_recording;
++}
++void ra_trace_mark(unsigned event, uint64_t id, int64_t value)
++{
++   if (ra_trace_active())
++   {
++      if (event == RA_TRACE_TIMING_SUPPORT)
++      {
++         if (ra_trace_timing_supported == (int)value) return;
++         ra_trace_timing_supported = (int)value;
++      }
++      ra_trace_buffer_add(&ra_trace_buf, ra_trace_clock_ns(),
++            ra_trace_iteration,event,ra_trace_state,id,value);
++   }
++}
++void ra_trace_set_state(unsigned state)
++{
++   if (!ra_trace_owner || state == ra_trace_state) return;
++   ra_trace_state=state;
++   ra_trace_mark(RA_TRACE_STATE,0,state);
++}
++uint64_t ra_trace_present_id(uint32_t id)
++{
++   return ra_trace_active() ? ((uint64_t)ra_trace_generation << 32) | id : 0;
++}
++void ra_trace_swapchain_reset(void)
++{
++   if (ra_trace_active())
++   {
++      ra_trace_mark(RA_TRACE_SWAPCHAIN,ra_trace_generation,0);
++      ++ra_trace_generation;
++      ra_trace_timing_supported = -1;
++   }
++}
++void ra_trace_feedback(unsigned type, uint64_t id, uint64_t absolute_ns)
++{
++   if (ra_trace_active())
++   {
++      /* Zero desired time = ASAP, not a timestamp. Preserve that as -1. */
++      int64_t relative = absolute_ns ? (int64_t)absolute_ns - (int64_t)ra_trace_buf.start_ns : -1;
++      if (type == RA_TRACE_PRESENT_FEEDBACK && relative >= 0)
++      {
++         ++ra_trace_feedback_count;
++         if (absolute_ns > ra_trace_latest_present_ns)
++            ra_trace_latest_present_ns = absolute_ns;
++      }
++      ra_trace_mark(type,id,relative);
++   }
++}
++static void ra_trace_notify(const char *msg)
++{
++   RARCH_LOG("[Diagnostic trace] %s\n", msg);
++   runloop_msg_queue_push(msg, strlen(msg), 1, 180, false, NULL,
++         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
++}
++/* JNI method creates a private cache staging directory. Native CSV is closed
++ * before Java's worker receives the directory. MediaStore publish is atomic
++ * from the file picker's point of view (IS_PENDING). */
++static bool ra_trace_export(void)
++{
++   JNIEnv *env = jni_thread_getenv();
++   jclass cls;
++   jmethodID create, publish;
++   jstring jdir;
++   const char *dir;
++   char trace_path[PATH_MAX_LENGTH];
++   char meta_path[PATH_MAX_LENGTH];
++   FILE *fp;
++   bool ok=false;
++   bool meta_ok;
++   int n1,n2;
++   if (!env || !g_android || !g_android->activity) return false;
++   cls=(*env)->GetObjectClass(env,g_android->activity->clazz);
++   if (!cls) goto exception;
++   create=(*env)->GetMethodID(env,cls,"createDiagnosticStaging","()Ljava/lang/String;");
++   if (!create) goto out;
++   publish=(*env)->GetMethodID(env,cls,"publishDiagnosticStaging","(Ljava/lang/String;)V");
++   if (!publish) goto out;
++   jdir=(jstring)(*env)->CallObjectMethod(env,g_android->activity->clazz,create);
++   if ((*env)->ExceptionCheck(env) || !jdir) goto out;
++   dir=(*env)->GetStringUTFChars(env,jdir,NULL);
++   if (!dir) { (*env)->DeleteLocalRef(env,jdir); goto out; }
++   n1=snprintf(trace_path,sizeof(trace_path),"%s/trace.csv",dir);
++   n2=snprintf(meta_path,sizeof(meta_path),"%s/metadata.json",dir);
++   (*env)->ReleaseStringUTFChars(env,jdir,dir);
++   if (n1<0 || n2<0 || (size_t)n1>=sizeof(trace_path) || (size_t)n2>=sizeof(meta_path))
++      goto out_dir;
++   fp=fopen(trace_path,"wb");
++   if (!fp) goto out_dir;
++   ok=ra_trace_buffer_write(&ra_trace_buf,fp)!=0;
++   if (fclose(fp)!=0) ok=false;
++   if (!ok) goto out_dir;
++   fp=fopen(meta_path,"wb");
++   if (!fp) { ok=false; goto out_dir; }
++   meta_ok=fprintf(fp,"{\n%s,\n\"records\":%" PRIu64 ",\n\"dropped_records\":%" PRIu64 ",\n\"duration_ns\":%" PRIu64
++         ",\n\"presentation_feedback_records\":%" PRIu64 ",\n\"last_display_timing_support\":%d\n}\n",
++         ra_trace_start_metadata,(uint64_t)ra_trace_buf.count,ra_trace_buf.dropped,
++         ra_trace_stop_ns-ra_trace_buf.start_ns,ra_trace_feedback_count,ra_trace_timing_supported)>=0;
++   if (fclose(fp)!=0) meta_ok=false;
++   ok=meta_ok;
++   if (ok)
++   {
++      (*env)->CallVoidMethod(env,g_android->activity->clazz,publish,jdir);
++      ok=!(*env)->ExceptionCheck(env);
++   }
++out_dir:
++   (*env)->DeleteLocalRef(env,jdir);
++out:
++   (*env)->DeleteLocalRef(env,cls);
++exception:
++   if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok=false; }
++   return ok;
++}
++void ra_trace_finish(void)
++{
++   if (!ra_trace_active()) return;
++   ra_trace_mark(RA_TRACE_STOP,0,0);
++   ra_trace_stop_ns=ra_trace_clock_ns();
++   ra_trace_recording=false;
++   /* Keep the buffer on synchronous staging failure; a later ON retries. */
++   if (ra_trace_export())
++   {
++      ra_trace_buffer_free(&ra_trace_buf);
++      ra_trace_notify("Diagnostic trace export queued");
++   }
++   else
++      ra_trace_notify("Diagnostic trace staging failed; trace kept in RAM");
++}
++void ra_trace_control(bool *enable, bool threaded)
++{
++   settings_t *s = config_get_ptr();
++   video_driver_state_t *v = video_state_get_ptr();
++   const char *vid;
++   const char *aud;
++   if (!ra_trace_owner) *enable=false; /* Never resume a saved recording at startup. */
++   ra_trace_owner=1;
++   if (ra_trace_recording) ++ra_trace_iteration;
++   if (threaded && *enable)
++   {
++      *enable=false;
++      ra_trace_notify("Diagnostic trace requires Threaded Video Pipeline OFF");
++   }
++   if (ra_trace_recording && (!*enable || ra_trace_buf.count >= ra_trace_buf.capacity-64))
++   {
++      *enable=false;
++      ra_trace_finish();
++      return;
++   }
++   if (!*enable || ra_trace_recording) return;
++   if (ra_trace_buf.records)
++   {
++      /* Previous synchronous staging failure: retry before accepting a new capture. */
++      if (!ra_trace_export())
++      {
++         *enable=false;
++         ra_trace_notify("Previous diagnostic trace could not be exported");
++         return;
++      }
++      ra_trace_buffer_free(&ra_trace_buf);
++      *enable=false;
++      ra_trace_notify("Previous diagnostic trace export queued; toggle ON again to record");
++      return;
++   }
++   if (!ra_trace_buffer_init(&ra_trace_buf,RA_TRACE_CAPACITY,ra_trace_clock_ns()))
++   {
++      *enable=false;
++      ra_trace_notify("Cannot allocate diagnostic trace buffer");
++      return;
++   }
++   /* Start time after prefault; no synthetic allocation interval in trace. */
++   ra_trace_buf.start_ns=ra_trace_clock_ns();
++   ra_trace_iteration=0;
++   ra_trace_generation=1;
++   ra_trace_timing_supported=-1;
++   ra_trace_feedback_count=0;
++   ra_trace_latest_present_ns=0;
++   vid=video_driver_get_ident();
++   aud=audio_driver_get_ident();
++   /* Driver identifiers are internal, fixed strings, not user paths. */
++   snprintf(ra_trace_start_metadata,sizeof(ra_trace_start_metadata),
++      "\"schema\":1,\n\"base_commit\":\"493eec70e85c48d06cea7825edbb5b02dc0dbf5a\",\n"
++      "\"diagnostic_revision\":\"diag-v1\",\n\"build_git_version\":\"%s\",\n\"clock\":\"CLOCK_MONOTONIC, relative ns\",\n"
++      "\"core_fps\":%.9g,\n\"core_sample_rate\":%.9g,\n\"configured_display_hz\":%.9g,\n"
++      "\"video_driver\":\"%s\",\n\"audio_driver\":\"%s\",\n"
++      "\"vsync\":%d,\n\"audio_sync\":%d,\n\"exact_content_rate\":%d,\n"
++      "\"gated_sampling\":%d,\n\"display_sampling\":%d,\n\"swap_interval\":%u,\n\"frame_delay\":%u,\n\"auto_frame_delay\":%d,\n\"threaded_video\":0",
++#ifdef HAVE_GIT_VERSION
++      retroarch_git_version,
++#else
++      "unavailable",
++#endif
++      v->av_info.timing.fps,v->av_info.timing.sample_rate,(double)s->floats.video_refresh_rate,
++      vid?vid:"unknown",aud?aud:"unknown",s->bools.video_vsync,s->bools.audio_sync,
++      s->bools.vrr_runloop_enable,s->bools.video_frame_time_sample_gated,
++      s->bools.video_frame_time_sample_from_display,s->uints.video_swap_interval,
++      s->uints.video_frame_delay,s->bools.video_frame_delay_auto);
++   ra_trace_recording=true;
++   ra_trace_mark(RA_TRACE_STATE,0,ra_trace_state);
++   ra_trace_notify("Diagnostic trace recording");
++}
+diff --git a/diagnostics/ra_trace_buffer.h b/diagnostics/ra_trace_buffer.h
+new file mode 100644
+index 0000000..36315fa
+--- /dev/null
++++ b/diagnostics/ra_trace_buffer.h
+@@ -0,0 +1,71 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#ifndef RA_TRACE_BUFFER_H
++#define RA_TRACE_BUFFER_H
++#include <stdint.h>
++#include <retro_inline.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <inttypes.h>
++#include <string.h>
++#define RA_TRACE_CAPACITY 524288u
++
++typedef struct ra_trace_record {
++   uint64_t time_ns, iteration, id;
++   int64_t value;
++   unsigned event, state;
++} ra_trace_record_t;
++typedef struct ra_trace_buffer {
++   ra_trace_record_t *records;
++   size_t count, capacity;
++   uint64_t dropped, start_ns;
++} ra_trace_buffer_t;
++
++static INLINE int ra_trace_buffer_init(ra_trace_buffer_t *b, size_t capacity,
++      uint64_t now)
++{
++   size_t i, bytes;
++   volatile unsigned char *touch;
++   if (b->records || !capacity || capacity > SIZE_MAX / sizeof(*b->records))
++      return 0;
++   b->records = (ra_trace_record_t*)calloc(capacity, sizeof(*b->records));
++   if (!b->records) return 0;
++   bytes = capacity * sizeof(*b->records);
++   touch = (volatile unsigned char*)b->records;
++   /* Fault in all pages before the first gameplay callback. */
++   for (i=0; i<bytes; i+=4096) touch[i]=0;
++   touch[bytes-1]=0;
++   b->count=0; b->capacity=capacity; b->dropped=0; b->start_ns=now;
++   return 1;
++}
++static INLINE void ra_trace_buffer_add(ra_trace_buffer_t *b, uint64_t now,
++      uint64_t iteration, unsigned event, unsigned state, uint64_t id,
++      int64_t value)
++{
++   ra_trace_record_t *r;
++   if (!b->records) return;
++   if (now < b->start_ns || b->count >= b->capacity)
++   { b->dropped++; return; }
++   r=&b->records[b->count++];
++   r->time_ns=now-b->start_ns; r->iteration=iteration; r->event=event;
++   r->state=state; r->id=id; r->value=value;
++}
++static INLINE int ra_trace_buffer_write(const ra_trace_buffer_t *b, FILE *out)
++{
++   size_t i;
++   if (!out || fprintf(out,"time_ns,iteration,event,state,id,value\n") < 0)
++      return 0;
++   for (i=0; i<b->count; i++)
++   {
++      const ra_trace_record_t *r=&b->records[i];
++      if (fprintf(out,"%" PRIu64 ",%" PRIu64 ",%u,%u,%" PRIu64 ",%" PRId64 "\n",
++            r->time_ns,r->iteration,r->event,r->state,r->id,r->value)<0)
++         return 0;
++   }
++   return fflush(out)==0 && !ferror(out);
++}
++static INLINE void ra_trace_buffer_free(ra_trace_buffer_t *b)
++{
++   free(b->records); memset(b,0,sizeof(*b));
++}
++#endif
+diff --git a/diagnostics/test_diag.c b/diagnostics/test_diag.c
+new file mode 100644
+index 0000000..058f636
+--- /dev/null
++++ b/diagnostics/test_diag.c
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#include "ra_frame_metrics.h"
++#include "ra_trace_buffer.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++int main(void)
++{
++   int baseline = 0;
++   int64_t samples[2048], scratch[2048];
++   ra_frame_metrics_t m;
++   unsigned i;
++   ra_trace_buffer_t trace = {0, 0, 0, 0, 0};
++   FILE *f;
++   char line[256];
++
++   /* 50 FPS samples survive the 120 Hz mismatch, including short/long stalls. */
++   assert(!ra_frame_interval_accept(&baseline, 1, 1, 20000));
++   assert(ra_frame_interval_accept(&baseline, 1, 1, 20000));
++   assert(ra_frame_interval_accept(&baseline, 1, 1, 100000));
++   assert(ra_frame_interval_accept(&baseline, 1, 1, 1000));
++   /* Menu/pause: no gap across a transition, even without intervening callbacks. */
++   assert(!ra_frame_interval_accept(&baseline, 0, 1, 5000000));
++   assert(!ra_frame_interval_accept(&baseline, 1, 1, 5000000));
++   assert(ra_frame_interval_accept(&baseline, 1, 1, 20000));
++   baseline=0;
++   assert(!ra_frame_interval_accept(&baseline, 1, 1, 4000000));
++   assert(ra_frame_interval_accept(&baseline, 1, 1, 20000));
++   assert(!ra_frame_interval_accept(&baseline, 1, 0, 20000));
++   assert(!ra_frame_interval_accept(&baseline, 1, 1, 0));
++   for (i=0;i<2048;i++) samples[i]=20000;
++   m=ra_frame_measure(samples,2048,scratch);
++   assert(m.mean==20000 && m.sd==0 && m.p99==20000);
++   samples[1024]=100000;
++   m=ra_frame_measure(samples,2048,scratch);
++   assert(fabs(m.mean-20039.0625)<1e-8);
++   assert(fabs(m.sd-80000.0/sqrt(2048.0))<1e-7);
++   assert(m.min==20000 && m.max==100000 && m.p50==20000 && m.p99==20000);
++   samples[0]=INT64_C(9000000000); /* no integer overflow */
++   m=ra_frame_measure(samples,2048,scratch);
++   assert(isfinite(m.sd) && m.max==9000000000.0);
++   m=ra_frame_measure(samples,0,scratch);
++   assert(m.count==0 && m.mean==0 && m.sd==0);
++
++   assert(ra_trace_buffer_init(&trace,2,1000));
++   assert(!ra_trace_buffer_init(&trace,2,1000));
++   ra_trace_buffer_add(&trace,1000,1,1,0,123,456);
++   ra_trace_buffer_add(&trace,2000,2,16,0,123,-500);
++   ra_trace_buffer_add(&trace,3000,3,1,0,0,0);
++   assert(trace.count==2 && trace.dropped==1);
++   assert(trace.records[1].time_ns==1000 && trace.records[1].value==-500);
++   f=tmpfile(); assert(f && ra_trace_buffer_write(&trace,f));
++   rewind(f);
++   assert(fgets(line,sizeof(line),f) && !strcmp(line,"time_ns,iteration,event,state,id,value\n"));
++   assert(fgets(line,sizeof(line),f) && !strcmp(line,"0,1,1,0,123,456\n"));
++   assert(fgets(line,sizeof(line),f) && !strcmp(line,"1000,2,16,0,123,-500\n"));
++   assert(!fgets(line,sizeof(line),f));
++   fclose(f);
++   ra_trace_buffer_free(&trace);
++   assert(!trace.records && !trace.count && !trace.dropped);
++   puts("Diagnostic metrics and trace tests passed.");
++   return 0;
++}
+diff --git a/gfx/common/vulkan_common.c b/gfx/common/vulkan_common.c
+index c952b2f..4ef66fd 100644
+--- a/gfx/common/vulkan_common.c
++++ b/gfx/common/vulkan_common.c
+@@ -84,6 +84,7 @@ static void sw2_kept_release(gfx_ctx_vulkan_data_t *vk, bool surface);
+ 
+ #include "../../verbosity.h"
+ #include "../../configuration.h"
++#include "../../diagnostics/ra_trace.h"
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -3446,6 +3447,8 @@ static void vulkan_destroy_swapchain(gfx_ctx_vulkan_data_t *vk)
+ {
+    unsigned i;
+    unsigned j;
++   if (ra_trace_active() && vk->swapchain != VK_NULL_HANDLE)
++      ra_trace_swapchain_reset();
+ 
+    vk->context.flags &= ~(VK_CTX_FLAG_DEFERRED_PRESENT
+          | VK_CTX_FLAG_FRAME_SLOT_PENDING);
+@@ -7165,16 +7168,35 @@ retro_time_t vulkan_last_present_time(gfx_ctx_vulkan_data_t *vk)
+    uint32_t count = 8;
+    uint32_t i;
+    uint64_t latest = 0;
++   VkResult query_result;
+ 
+    if (!vk || !vk->display_timing_supported || !vk->display_timing_query
+          || vk->swapchain == VK_NULL_HANDLE)
+       return 0;
+    query = (PFN_vkGetPastPresentationTimingGOOGLE)vk->display_timing_query;
+-   if (query(vk->context.device, vk->swapchain, &count, timings) < 0)
++   ra_trace_mark(RA_TRACE_QUERY_BEGIN, 0, count);
++   query_result = query(vk->context.device, vk->swapchain, &count, timings);
++   if (query_result < 0)
++   {
++      ra_trace_mark(RA_TRACE_QUERY_END, 0, query_result);
+       return 0;
++   }
++   ra_trace_mark(RA_TRACE_QUERY_END, (uint64_t)query_result, count);
+    for (i = 0; i < count; i++)
++   {
+       if (timings[i].actualPresentTime > latest)
+          latest = timings[i].actualPresentTime;
++#ifdef ANDROID
++      if (ra_trace_active() && timings[i].actualPresentTime)
++      {
++         uint64_t id = ra_trace_present_id(timings[i].presentID);
++         ra_trace_feedback(RA_TRACE_PRESENT_FEEDBACK, id, timings[i].actualPresentTime);
++         ra_trace_feedback(RA_TRACE_PRESENT_EARLIEST, id, timings[i].earliestPresentTime);
++         ra_trace_feedback(RA_TRACE_PRESENT_DESIRED, id, timings[i].desiredPresentTime);
++         ra_trace_mark(RA_TRACE_PRESENT_MARGIN, id, timings[i].presentMargin);
++      }
++#endif
++   }
+    return (retro_time_t)(latest / 1000);
+ }
+ 
+@@ -7979,6 +8001,14 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
+    VkPresentTimeGOOGLE ptime;
+    VkResult result                 = VK_SUCCESS;
+    VkResult err                    = VK_SUCCESS;
++#ifdef ANDROID
++   uint64_t trace_id = 0;
++   if (ra_trace_active())
++   {
++      bool supported = vk->display_timing_supported && vk->display_timing_query;
++      ra_trace_mark(RA_TRACE_TIMING_SUPPORT, 0, supported);
++   }
++#endif
+ 
+    present.sType                   = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    present.pNext                   = NULL;
+@@ -7999,6 +8029,9 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
+       ptime.presentID            = ++vk->present_id;
+       ptime.desiredPresentTime   = 0;
+       present.pNext              = &times;
++#ifdef ANDROID
++      trace_id = ra_trace_present_id(ptime.presentID);
++#endif
+    }
+ 
+    /* queue_lock is for the queue call and is dropped the moment it
+@@ -8024,8 +8057,14 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
+       vulkan_low_latency_present_begin(vk);
+ #ifdef HAVE_THREADS
+       slock_lock(vk->context.queue_lock);
++#endif
++#ifdef ANDROID
++      ra_trace_mark(RA_TRACE_PRESENT_BEGIN, trace_id, index);
+ #endif
+       err = vkQueuePresentKHR(vk->context.queue, &present);
++#ifdef ANDROID
++      ra_trace_mark(RA_TRACE_PRESENT_END, trace_id, err == VK_SUCCESS ? result : err);
++#endif
+ #ifdef HAVE_THREADS
+       slock_unlock(vk->context.queue_lock);
+ #endif
+diff --git a/gfx/drivers/vulkan.c b/gfx/drivers/vulkan.c
+index 51e7f28..06ef5ae 100644
+--- a/gfx/drivers/vulkan.c
++++ b/gfx/drivers/vulkan.c
+@@ -59,6 +59,7 @@
+ #endif
+ 
+ #include "../common/vulkan_common.h"
++#include "../../diagnostics/ra_trace.h"
+ #include "../common/vulkan_surface_format.h"
+ #include "../common/spirv_shaders.h"
+ #ifdef HAVE_VAAPI
+@@ -17427,7 +17428,9 @@ static bool vulkan_frame(void *data, const void *frame,
+       VkFence capture_fence = pyrowave_fence;
+       if (capture_fence) fence = capture_fence;
+ #endif
++      ra_trace_mark(RA_TRACE_SUBMIT_BEGIN, frame_index, 0);
+       result = vkQueueSubmit(vk->context->queue, 1, &submit_info, fence);
++      ra_trace_mark(RA_TRACE_SUBMIT_END, frame_index, result);
+ #ifdef HAVE_RECORD_PYROWAVE_VULKAN
+       if (video_info->recording_pyrowave)
+       {
+@@ -17525,7 +17528,9 @@ static bool vulkan_frame(void *data, const void *frame,
+        * vulkan_get_last_present_sync() */
+       retro_perf_tick_t c0 = cpu_features_get_perf_counter();
+       retro_perf_tick_t c1, c2;
++      ra_trace_mark(RA_TRACE_FENCE_BEGIN, frame_index, 0);
+       vulkan_await_frame_before_present(vk, frame_index);
++      ra_trace_mark(RA_TRACE_FENCE_END, frame_index, 0);
+       c1 = cpu_features_get_perf_counter();
+       vk->ctx_driver->swap_buffers(vk->ctx_data);
+       c2 = cpu_features_get_perf_counter();
+diff --git a/gfx/drivers_context/android_vk_ctx.c b/gfx/drivers_context/android_vk_ctx.c
+index 1083c28..437e0c8 100644
+--- a/gfx/drivers_context/android_vk_ctx.c
++++ b/gfx/drivers_context/android_vk_ctx.c
+@@ -33,6 +33,7 @@
+ #include "../../frontend/drivers/platform_unix.h"
+ #include "../../verbosity.h"
+ #include "../../configuration.h"
++#include "../../diagnostics/ra_trace.h"
+ 
+ typedef struct
+ {
+@@ -266,7 +267,18 @@ static void android_gfx_ctx_vk_swap_buffers(void *data)
+       if (and->vk.swapchain != VK_NULL_HANDLE)
+          vulkan_present(&and->vk, and->vk.context.current_swapchain_index);
+    }
++   ra_trace_mark(RA_TRACE_ACQUIRE_BEGIN, 0, 0);
+    vulkan_acquire_next_image(&and->vk);
++   ra_trace_mark(RA_TRACE_ACQUIRE_END, 0,
++         (and->vk.context.flags & VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN) != 0);
++   /* Independent display feedback, even when the ordinary HUD measures
++    * loop cadence. If the ordinary display sampling is enabled, its query
++    * already records feedback; don't consume the same API twice. */
++   if (ra_trace_active() && and->vk.display_timing_supported
++         && and->vk.display_timing_query
++         && !config_get_ptr()->bools.video_frame_time_sample_from_display
++         && (and->vk.present_id & 3u) == 0)
++      (void)vulkan_last_present_time(&and->vk);
+ }
+ 
+ static void android_gfx_ctx_vk_set_swap_interval(void *data, int swap_interval)
+diff --git a/gfx/video_driver.c b/gfx/video_driver.c
+index f5440e4..b45edb1 100644
+--- a/gfx/video_driver.c
++++ b/gfx/video_driver.c
+@@ -43,6 +43,8 @@
+ #include <formats/video_hw_frame.h>
+ #include "../cores/internal_cores.h"
+ #include "video_driver.h"
++#include "../diagnostics/ra_frame_metrics.h"
++#include "../diagnostics/ra_trace.h"
+ #include "common/video_mode_select.h"
+ #include "video_hdr_metadata.h"
+ #include "gfx_media_display.h"
+@@ -916,6 +918,23 @@ const video_driver_t *video_drivers[] = {
+ };
+ 
+ static video_driver_state_t video_driver_st;
++
++#ifdef ANDROID
++#include "../diagnostics/ra_trace_android.inc"
++#endif
++
++static ra_frame_metrics_t diagnostic_metrics;
++static int64_t diagnostic_scratch[MEASURE_FRAME_TIME_SAMPLES_COUNT];
++static retro_time_t diagnostic_metrics_time;
++static uint64_t diagnostic_metrics_count;
++
++void video_driver_diag_boundary(void)
++{
++   if (video_driver_st.diagnostic_baseline_valid || video_driver_st.last_present_time)
++      ra_trace_mark(RA_TRACE_BOUNDARY, 0, 0);
++   video_driver_st.diagnostic_baseline_valid = 0;
++   video_driver_st.last_present_time = 0;
++}
+ static gfx_media_display_owner_t video_media_refresh_owner;
+ static retro_atomic_int_t video_media_refresh_output_changed = RETRO_ATOMIC_INT_INITIALIZER(0);
+ #if defined(HAVE_X11) && defined(HAVE_XRANDR)
+@@ -4816,6 +4835,7 @@ void video_driver_free_internal(void)
+ #endif
+ 
+    video_st->max_geometry_capacity = 0;
++   video_driver_diag_boundary();
+    command_event(CMD_EVENT_OVERLAY_UNLOAD, NULL);
+    /* The next driver's window may be on another output */
+    video_st->window_refresh_hint  = 0.0f;
+@@ -6614,49 +6634,21 @@ void video_driver_set_overlay_viewport(const struct overlay *active)
+ bool video_monitor_fps_statistics(double *refresh_rate,
+       double *deviation, unsigned *sample_points)
+ {
+-   unsigned i;
+-   retro_time_t accum             = 0;
+-   retro_time_t avg               = 0;
+-   retro_time_t accum_var         = 0;
+-   unsigned samples               = 0;
++   ra_frame_metrics_t m;
++   unsigned samples;
+    video_driver_state_t *video_st = &video_driver_st;
+-
+ #ifdef HAVE_THREADS
+    if (VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st))
+       return false;
+ #endif
+-
+-   if ((samples = MIN(MEASURE_FRAME_TIME_SAMPLES_COUNT,
+-         (unsigned)video_st->frame_time_count)) < 2)
+-      return false;
+-
+-   /* Measure statistics on frame time (microsecs), *not* FPS. */
+-   for (i = 0; i < samples; i++)
+-   {
+-      accum += video_st->frame_time_samples[i];
+-#if 0
+-      RARCH_LOG("[Video] Interval #%u: %d usec / frame.\n",
+-            i, (int)frame_time_samples[i]);
+-#endif
+-   }
+-
+-   avg = accum / samples;
+-
+-   /* Drop first measurement. It is likely to be bad. */
+-   for (i = 0; i < samples; i++)
+-   {
+-      retro_time_t diff  = video_st->frame_time_samples[i] - avg;
+-      accum_var         += diff * diff;
+-   }
+-
+-   *deviation            = sqrt((double)accum_var / (samples - 1)) / avg;
+-
+-   if (refresh_rate)
+-      *refresh_rate      = 1000000.0 / avg;
+-
+-   if (sample_points)
+-      *sample_points     = samples;
+-
++   samples = (unsigned)MIN((uint64_t)MEASURE_FRAME_TIME_SAMPLES_COUNT,
++         video_st->frame_time_count);
++   if (samples < 2) return false;
++   m = ra_frame_measure(video_st->frame_time_samples, samples, NULL);
++   if (m.mean <= 0.0) return false;
++   if (deviation) *deviation = m.sd / m.mean;
++   if (refresh_rate) *refresh_rate = 1000000.0 / m.mean;
++   if (sample_points) *sample_points = samples;
+    return true;
+ }
+ 
+@@ -6946,6 +6938,11 @@ void video_driver_monitor_reset(void)
+ {
+    video_driver_state_t *video_st = &video_driver_st;
+    video_st->frame_time_count = 0;
++   video_st->diagnostic_last_sample = 0;
++   diagnostic_metrics_count = 0;
++   diagnostic_metrics_time = 0;
++   memset(&diagnostic_metrics, 0, sizeof(diagnostic_metrics));
++   video_driver_diag_boundary();
+ }
+ 
+ void video_driver_set_aspect_ratio(void)
+@@ -10847,6 +10844,10 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
+       video_driver_modify_disp_flags(0, VIDEO_FLAG_STARTED_FULLSCREEN);
+ 
+    /* Reset video frame count */
++   video_driver_monitor_reset();
++   video_st->diagnostic_display_seen = false;
++   video_st->diagnostic_display_requested = false;
++   video_st->diagnostic_previous_display = false;
+    video_st->frame_count             = 0;
+    video_st->frame_drop_count        = 0;
+ 
+@@ -11407,6 +11408,8 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
+    audio_driver_state_t *audio_st         = audio_state_get_ptr();
+    audio_statistics_t audio_stats;
+    double stddev                          = 0.0;
++   retro_time_t diagnostic_now = cpu_features_get_time_usec();
++   bool diagnostic_threaded = VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st);
+    /* The driver's name, not the wrapper's under threaded video. */
+    const char *video_ident                = video_driver_get_ident();
+    const void *cache_data                 = NULL;
+@@ -11431,7 +11434,18 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
+    audio_stats.close_to_blocking          = 0.0f;
+ 
+    audio_compute_buffer_statistics(&audio_stats);
+-   video_monitor_fps_statistics(NULL, &stddev, NULL);
++   if (!diagnostic_threaded && (!diagnostic_metrics_time
++         || diagnostic_now - diagnostic_metrics_time >= 500000))
++   {
++      unsigned n = (unsigned)MIN((uint64_t)MEASURE_FRAME_TIME_SAMPLES_COUNT,
++            video_st->frame_time_count);
++      if (diagnostic_metrics_count != video_st->frame_time_count || !diagnostic_metrics_time)
++         diagnostic_metrics = ra_frame_measure(video_st->frame_time_samples, n, diagnostic_scratch);
++      diagnostic_metrics_count = video_st->frame_time_count;
++      diagnostic_metrics_time = diagnostic_now;
++   }
++   if (!diagnostic_threaded && diagnostic_metrics.mean > 0)
++      stddev = diagnostic_metrics.sd / diagnostic_metrics.mean;
+    frame_cache_peek(&cache_data, &cache_dims, &cache_pitch);
+ 
+    video_info->osd_stat_params.x           = 0.001f;
+@@ -11456,32 +11470,56 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
+       bool have_ho = video_thread_get_handoff_stats(&ho);
+ #endif
+       size_t __len = video_driver_stat_appendf(video_st->stat_text, 0,
+-            "CORE AV_INFO\n"
+-            " Size:       %ux%u\n"
+-            " -Base:      %ux%u\n"
+-            " -Max:       %ux%u\n"
+-            " Aspect:     %3.5f\n"
+-            " FPS:        %3.4f\n"
+-            " SampleRate: %.0f\n"
+-            " -Format:    %s\n"
++            "CORE: %.4f fps / %.0f Hz\n",
++            av_info->timing.fps, av_info->timing.sample_rate);
++      if (!diagnostic_threaded && diagnostic_metrics.count >= 2)
++         __len = video_driver_stat_appendf(video_st->stat_text, __len,
++            "TIMING: %s (%s)\n"
++            " Mean/SD: %.3f/%.3f ms\n"
++            " Min/Max: %.3f/%.3f ms\n"
++            " P50/95/99: %.3f/%.3f/%.3f ms\n"
++            " Samples: %u Age: %.0f ms\n"
++            " Accept/Skip: %" PRIu64 "/%" PRIu64 "\n",
++            video_st->frame_time_from_display ? "Display" : "Loop",
++            settings->bools.video_frame_time_sample_gated ? "stable" : "legacy",
++            diagnostic_metrics.mean/1000., diagnostic_metrics.sd/1000.,
++            diagnostic_metrics.min/1000., diagnostic_metrics.max/1000.,
++            diagnostic_metrics.p50/1000.,diagnostic_metrics.p95/1000.,diagnostic_metrics.p99/1000.,
++            diagnostic_metrics.count,
++            video_st->diagnostic_last_sample > 0 ? (diagnostic_now-video_st->diagnostic_last_sample)/1000. : -1.,
++            video_st->diagnostic_samples_accepted,video_st->diagnostic_samples_excluded);
++      else
++         __len = video_driver_stat_appendf(video_st->stat_text, __len,
++            "TIMING: %s\n Samples: %u (skip %" PRIu64 ")\n",
++            diagnostic_threaded ? "threaded: unavailable" : "waiting for samples",
++            diagnostic_threaded ? 0u : (unsigned)MIN((uint64_t)MEASURE_FRAME_TIME_SAMPLES_COUNT,
++                  video_st->frame_time_count), video_st->diagnostic_samples_excluded);
++#ifdef ANDROID
++      if (ra_trace_active())
++      {
++         uint64_t now_ns = ra_trace_clock_ns();
++         if (ra_trace_latest_present_ns && now_ns >= ra_trace_latest_present_ns)
++            __len = video_driver_stat_appendf(video_st->stat_text, __len,
++                  "TRACE: %.0fs %u%% P:%" PRIu64 "/%.0fms\n",
++                  (now_ns-ra_trace_buf.start_ns)/1e9,
++                  (unsigned)(100*ra_trace_buf.count/ra_trace_buf.capacity),
++                  ra_trace_feedback_count, (now_ns-ra_trace_latest_present_ns)/1e6);
++         else
++            __len = video_driver_stat_appendf(video_st->stat_text, __len,
++                  "TRACE: %.0fs %u%% P:%s\n", (now_ns-ra_trace_buf.start_ns)/1e9,
++                  (unsigned)(100*ra_trace_buf.count/ra_trace_buf.capacity),
++                  ra_trace_timing_supported == 0 ? "n/a" : "waiting");
++      }
++#endif
++      __len = video_driver_stat_appendf(video_st->stat_text, __len,
+             "VIDEO: %s %s\n"
+             " Viewport:   %ux%u\n"
+             " Scale:      %ux%u\n"
+             " Scale X/Y:  %2.2f/%2.2f\n"
+             " Refresh:  %7.2f hz\n"
+             " FrameRate:%7.2f fps\n"
+-            " FrameTime %s:%5.2f ms\n"
++            " PacePeriod: %5.2f ms\n"
+             ,
+-            VIDEO_SCALE_W(cache_dims),
+-            VIDEO_SCALE_H(cache_dims),
+-            av_info->geometry.base_width,
+-            av_info->geometry.base_height,
+-            av_info->geometry.max_width,
+-            av_info->geometry.max_height,
+-            av_info->geometry.aspect_ratio,
+-            av_info->timing.fps,
+-            av_info->timing.sample_rate,
+-            (audio_st->stat_core_is_float) ? "FLOAT" : "INT16",
+             video_ident ? video_ident : "n/a",
+             pixel_format_name(video_st->pix_fmt),
+             VIDEO_SCALE_W(video_info->dims),
+@@ -11496,12 +11534,11 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
+                   : (float)VIDEO_SCALE_H(cache_dims)),
+             video_info->refresh_rate,
+             (runloop_st->pace_period_usec) ? 1000000.0f / (double)runloop_st->pace_period_usec : 0,
+-            video_st->frame_time_from_display ? "D" : "L",
+             (runloop_st->pace_period_usec) ? runloop_st->pace_period_usec / 1000.0f : 0);
+ 
+       /* Frame times are not sampled under threaded video, so there
+        * is no deviation to show. */
+-      if (!VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st))
++      if (!diagnostic_threaded && diagnostic_metrics.count >= 2)
+          __len = video_driver_stat_appendf(video_st->stat_text, __len,
+                " -Deviation:%6.2f %%\n", 100.0f * stddev);
+ 
+@@ -11892,6 +11929,21 @@ static void video_driver_frame_present(const void *data, unsigned width,
+          || runloop_st->core_run_time > runloop_st->core_runtime_last)
+       runloop_st->core_run_time     = 0;
+ 
++   if (ra_trace_active())
++   {
++      unsigned state = 0;
++#ifdef HAVE_MENU
++      if (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE) state |= RA_TRACE_MENU;
++#endif
++      if (runloop_st->flags & RUNLOOP_FLAG_PAUSED) state |= RA_TRACE_PAUSED;
++      if (runloop_st->flags & RUNLOOP_FLAG_IDLE) state |= RA_TRACE_IDLE;
++      if (runloop_st->flags & RUNLOOP_FLAG_FASTMOTION) state |= RA_TRACE_FAST;
++      if (runloop_st->flags & RUNLOOP_FLAG_SLOWMOTION) state |= RA_TRACE_SLOW;
++      if (!runloop_content_loaded() || runloop_st->content_switching) state |= RA_TRACE_NO_CONTENT;
++      ra_trace_set_state(state);
++      ra_trace_mark(RA_TRACE_CALLBACK, video_st->frame_count, runloop_st->core_run_time);
++   }
++
+    /* Publish the new cached frame metadata atomically under the
+     * lifetime lock so concurrent off-thread readers (task workers
+     * for screenshots / translation) see a consistent (data,
+@@ -11919,6 +11971,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
+    menu_is_alive = (video_info.menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
+ #endif
+ 
++
+    /* Take target refresh rate as initial FPS value instead of 0.00 */
+    if (!last_fps)
+       last_fps = video_info.refresh_rate;
+@@ -12061,125 +12114,100 @@ static void video_driver_frame_present(const void *data, unsigned width,
+    /* Get the amount of frames per seconds. */
+    if (video_st->frame_count)
+    {
+-      unsigned fps_update_interval              = video_info.fps_update_interval;
+-      unsigned memory_update_interval           = video_info.memory_update_interval;
+-      frame_time                                = new_time - fps_time;
+-      fps_time                                  = new_time;
+-
+-      /* Measure the estimate from the display rather than the frame
+-       * loop, when asked and when something can report it. The delta
+-       * between consecutive reported presents is the display's period
+-       * with the core's cadence and the loop's own jitter removed. Not
+-       * under the threaded wrapper: the video thread owns the query
+-       * there, and this thread's frame boundaries are not presents.
+-       * A report that has not moved (compositor bypassed, driver
+-       * cannot say yet) leaves the loop measurement in place. */
+-      if (     settings->bools.video_frame_time_sample_from_display
++      unsigned fps_update_interval = video_info.fps_update_interval;
++      unsigned memory_update_interval = video_info.memory_update_interval;
++      retro_time_t sample = new_time - fps_time;
++      bool gated = settings->bools.video_frame_time_sample_gated;
++      bool want_display = settings->bools.video_frame_time_sample_from_display
+             && !video_driver_thread_wrapper_active()
+-            && video_st->poke
+-            && video_st->poke->get_last_present_time)
+-      {
+-         retro_time_t present = video_st->poke->get_last_present_time(
+-               video_st->data);
+-
+-         video_st->frame_time_from_display = false;
+-         if (present > 0)
++            && video_st->poke && video_st->poke->get_last_present_time;
++      bool eligible = video_st->frame_count >= 8
++            && !video_info.input_driver_nonblock_state
++            && !(runloop_st->flags & (RUNLOOP_FLAG_PAUSED | RUNLOOP_FLAG_IDLE
++                  | RUNLOOP_FLAG_FASTMOTION | RUNLOOP_FLAG_SLOWMOTION))
++            && !menu_is_alive && !runloop_st->content_switching && runloop_content_loaded();
++      bool accepted = false;
++      bool ready = true;
++      bool same_source = true;
++      retro_time_t present = 0;
++      frame_time = (float)sample;
++      fps_time = new_time;
++
++      if (gated != video_st->diagnostic_previous_gated
++            || want_display != video_st->diagnostic_display_requested)
++      {
++         video_driver_monitor_reset();
++         video_st->diagnostic_previous_gated = gated;
++         video_st->diagnostic_display_requested = want_display;
++         video_st->diagnostic_display_seen = false;
++         video_st->diagnostic_previous_display = false;
++      }
++      if (want_display)
++         present = video_st->poke->get_last_present_time(video_st->data);
++      video_st->frame_time_from_display = false;
++      if (gated && want_display && (video_st->diagnostic_display_seen || present > 0))
++      {
++         /* Once the selected driver reports display timestamps, do not mix
++          * fallback loop intervals into its statistics. A missing report
++          * is not a frame-time sample. Rebase at every state boundary. */
++         if (!video_st->diagnostic_display_seen)
+          {
+-            if (     video_st->last_present_time > 0
+-                  && present > video_st->last_present_time)
+-            {
+-               frame_time = present - video_st->last_present_time;
+-               video_st->frame_time_from_display = true;
+-            }
+-            video_st->last_present_time = present;
++            video_driver_monitor_reset();
++            video_st->diagnostic_display_seen = true;
+          }
++         video_st->frame_time_from_display = true;
++         ready = present > 0 && video_st->last_present_time > 0
++               && present > video_st->last_present_time;
++         if (ready)
++         {
++            sample = present - video_st->last_present_time;
++            frame_time = (float)sample;
++         }
++         if (!eligible) video_st->last_present_time = 0;
++         else if (present > 0) video_st->last_present_time = present;
+       }
+-      else
++      else if (want_display && present > 0)
+       {
+-         video_st->last_present_time       = 0;
+-         video_st->frame_time_from_display = false;
+-      }
+-
+-      /* Frame-time sampling.  Two modes:
+-       *
+-       *   1. Legacy (default; video_frame_time_sample_gated == false):
+-       *      sample every frame, substituting frame_time_target for
+-       *      fast-forward and startup frames.  This is the historical
+-       *      behaviour the reset toggles (Reset After Save State / Load
+-       *      State / Fast-Forward) were designed around -- the buffer
+-       *      accumulates contamination from menu sleep, blocking I/O,
+-       *      pause transitions, etc., and the toggles offer one-shot
+-       *      drains for known contaminators.
+-       *
+-       *   2. Gated (opt-in; video_frame_time_sample_gated == true):
+-       *      skip the write entirely when we're not in a steady-state
+-       *      that the buffer is supposed to be measuring.  The ring
+-       *      retains its last N clean samples; samples taken during
+-       *      menu, pause, fast-forward, or with frame_time outside a
+-       *      sanity envelope are not written and frame_time_count is
+-       *      not advanced.  The reset toggles become redundant under
+-       *      this mode since contamination never enters the buffer.
+-       *
+-       * Both modes still record the dropped-frame counter below
+-       * (separate from the rate-estimation buffer).
+-       */
+-      if (settings->bools.video_frame_time_sample_gated)
+-      {
+-         /* The clean-sample predicate.  Inline rather than factored
+-          * out so all conditions are visible in one place. */
+-         bool sample_clean    = true;
+-         retro_time_t expected_us = (retro_time_t)video_info.frame_time_target;
+-
+-         /* Startup warmup (same threshold the legacy path uses for
+-          * its substitution; here we just skip instead of substituting). */
+-         if (video_st->frame_count < 8)
+-            sample_clean      = false;
+-         /* Fast-forward / rewind: deltas are tiny and meaningless
+-          * for refresh estimation. */
+-         else if (video_info.input_driver_nonblock_state)
+-            sample_clean      = false;
+-         /* Paused: no new core advancement, only menu/cached_frame
+-          * replays. */
+-         else if (runloop_st->flags & RUNLOOP_FLAG_PAUSED)
+-            sample_clean      = false;
+-         /* Menu with libretro paused: only menu replays are firing,
+-          * pace reflects menu throttle (sleep / vsync), not core.
+-          * Menu with content actively running behind it (overlay-
+-          * menu, menu_pause_libretro == false) is still a valid
+-          * sample of core cadence and is allowed through. */
+-         else if (    menu_is_alive
+-                  &&  settings->bools.menu_pause_libretro)
+-            sample_clean      = false;
+-         /* Sanity envelope on the delta itself: reject anything
+-          * obviously outside steady-state.  Catches blocking I/O
+-          * gaps (save/load state, content boot, shader compile)
+-          * that don't have a per-frame flag we can check. */
+-         else if (expected_us > 0
+-                  && (   frame_time > expected_us * 2
+-                      || frame_time < expected_us / 2))
+-            sample_clean      = false;
+-
+-         if (sample_clean)
++         /* Legacy measurement mode retains its original fallback behavior. */
++         if (video_st->last_present_time > 0 && present > video_st->last_present_time)
+          {
+-            unsigned write_index                      = video_st->frame_time_count++
+-                                                     & (MEASURE_FRAME_TIME_SAMPLES_COUNT - 1);
+-            video_st->frame_time_samples[write_index] = frame_time;
++            sample = present - video_st->last_present_time;
++            frame_time = (float)sample;
++            video_st->frame_time_from_display = true;
+          }
+-         /* else: skip the write, don't advance count.  Ring keeps
+-          * its last N clean samples; statistics computed over them
+-          * remain meaningful even though the loop has been doing
+-          * other things since. */
++         video_st->last_present_time = present;
++      }
++      else if (!want_display)
++         video_st->last_present_time = 0;
++
++      same_source = video_st->diagnostic_previous_display == video_st->frame_time_from_display;
++      video_st->diagnostic_previous_display = video_st->frame_time_from_display;
++      if (gated)
++      {
++         /* All positive gameplay intervals are valid, including stalls.
++          * After menu/pause/startup/driver changes, first callback rebases. */
++         if (!eligible || ready || !video_st->diagnostic_baseline_valid)
++            accepted = ra_frame_interval_accept(&video_st->diagnostic_baseline_valid,
++                  eligible, same_source, ready ? sample : 0) != 0;
+       }
+       else
+       {
+-         /* Legacy path -- unchanged from pre-gating behaviour. */
+-         unsigned write_index                      = video_st->frame_time_count++
+-                                                  & (MEASURE_FRAME_TIME_SAMPLES_COUNT - 1);
+-         /* Don't let fast-forward frame times and startup hiccups to skew the stats */
+-         video_st->frame_time_samples[write_index] = (  video_info.input_driver_nonblock_state
+-                                                     || video_st->frame_count < 8)
+-                                                      ? video_info.frame_time_target : frame_time;
++         if (video_info.input_driver_nonblock_state || video_st->frame_count < 8)
++            sample = video_info.frame_time_target;
++         accepted = sample > 0;
++         video_st->diagnostic_baseline_valid = 0;
++      }
++      if (accepted)
++      {
++         unsigned write_index = video_st->frame_time_count++ & (MEASURE_FRAME_TIME_SAMPLES_COUNT - 1);
++         video_st->frame_time_samples[write_index] = sample;
++         video_st->diagnostic_last_sample = new_time;
++         video_st->diagnostic_samples_accepted++;
+       }
++      else
++         video_st->diagnostic_samples_excluded++;
++      ra_trace_mark(RA_TRACE_SAMPLE, (accepted ? 1u : 0u)
++            | (video_st->frame_time_from_display ? 2u : 0u), ready ? sample : -1);
+ 
+       /* Try to count dropped frames */
+       if (     video_st->frame_count > 8
+@@ -12547,8 +12575,12 @@ static void video_driver_frame_present(const void *data, unsigned width,
+    }
+ 
+    if (render_frame && video_info.statistics_show)
++   {
++      ra_trace_mark(RA_TRACE_HUD_BEGIN, 0, 0);
+       video_driver_frame_statistics(video_st, runloop_st, settings,
+             &video_info, rotation, menu_is_alive);
++      ra_trace_mark(RA_TRACE_HUD_END, 0, 0);
++   }
+ 
+    if (video_info.scanline_sync && !video_info.input_driver_nonblock_state)
+       video_driver_scanline_before_frame(video_st,
+@@ -12620,6 +12652,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
+                &convert_pitch, true);
+          pitch = convert_pitch;
+       }
++      ra_trace_mark(RA_TRACE_RENDER_BEGIN, video_st->frame_count, 0);
+       if (frame_cb(
+                video_st->data, data, dims,
+                video_st->frame_count, (unsigned)pitch,
+@@ -12635,6 +12668,8 @@ static void video_driver_frame_present(const void *data, unsigned width,
+          video_st->main_flags |=  VIDEO_FLAG_ACTIVE;
+       else
+          video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
++      ra_trace_mark(RA_TRACE_RENDER_END, video_st->frame_count,
++            (video_st->main_flags & VIDEO_FLAG_ACTIVE) != 0);
+ 
+       if (convert_lent)
+          retro_atomic_store_release_size(&video_st->frame_cache_keeper, 0);
+diff --git a/gfx/video_driver.h b/gfx/video_driver.h
+index 21a1a03..2020419 100644
+--- a/gfx/video_driver.h
++++ b/gfx/video_driver.h
+@@ -1968,6 +1968,14 @@ typedef struct
+    struct retro_system_av_info av_info; /* double alignment */
+    retro_time_t frame_time_samples[MEASURE_FRAME_TIME_SAMPLES_COUNT];
+    uint64_t frame_time_count;
++   uint64_t diagnostic_samples_accepted;
++   uint64_t diagnostic_samples_excluded;
++   retro_time_t diagnostic_last_sample;
++   int diagnostic_baseline_valid;
++   bool diagnostic_previous_display;
++   bool diagnostic_display_seen;
++   bool diagnostic_display_requested;
++   bool diagnostic_previous_gated;
+    uint64_t frame_count;
+    /* See video_frame_info_t::swap_count. */
+    uint64_t swap_count;
+@@ -2533,6 +2541,7 @@ bool video_driver_get_next_video_out(void);
+ bool video_driver_get_prev_video_out(void);
+ 
+ void video_driver_monitor_reset(void);
++void video_driver_diag_boundary(void);
+ 
+ void video_driver_set_aspect_ratio(void);
+ 
+diff --git a/menu/cbs/menu_cbs_sublabel.c b/menu/cbs/menu_cbs_sublabel.c
+index c16c6db..db1abac 100644
+--- a/menu/cbs/menu_cbs_sublabel.c
++++ b/menu/cbs/menu_cbs_sublabel.c
+@@ -2530,6 +2530,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
+       { MENU_ENUM_LABEL_VIDEO_FRAME_DELAY_AUTO, MENU_ENUM_SUBLABEL_VIDEO_FRAME_DELAY_AUTO },
+       { MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_FROM_DISPLAY, MENU_ENUM_SUBLABEL_VIDEO_FRAME_TIME_SAMPLE_FROM_DISPLAY },
+       { MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_GATED, MENU_ENUM_SUBLABEL_VIDEO_FRAME_TIME_SAMPLE_GATED },
++      { MENU_ENUM_LABEL_DIAGNOSTIC_TRACE_RECORDING, MENU_ENUM_SUBLABEL_DIAGNOSTIC_TRACE_RECORDING },
+       { MENU_ENUM_LABEL_VIDEO_SHADER_DELAY, MENU_ENUM_SUBLABEL_VIDEO_SHADER_DELAY },
+       { MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_INPUT_RES, MENU_ENUM_SUBLABEL_VIDEO_SHADER_SIMULATED_INPUT_RES },
+       { MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_INPUT_RES_WIDTH, MENU_ENUM_SUBLABEL_VIDEO_SHADER_SIMULATED_INPUT_RES_WIDTH },
+diff --git a/menu/menu_displaylist.c b/menu/menu_displaylist.c
+index 6b0570d..14472b9 100644
+--- a/menu/menu_displaylist.c
++++ b/menu/menu_displaylist.c
+@@ -15396,6 +15396,9 @@ unsigned menu_displaylist_build_list(
+             static menu_displaylist_build_info_selective_t build_list[] = {
+                {MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_AUTO,       PARSE_ONLY_FLOAT, true},
+                {MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_GATED, PARSE_ONLY_BOOL,  true},
++#ifdef ANDROID
++               {MENU_ENUM_LABEL_DIAGNOSTIC_TRACE_RECORDING,    PARSE_ONLY_BOOL,  true},
++#endif
+                /* Auto-reset toggle is redundant when gated sampling
+                 * is active (no contamination enters the buffer to
+                 * begin with), so it is hidden in that case to keep
+diff --git a/menu/menu_driver.c b/menu/menu_driver.c
+index 8fe6c6b..c83a8ce 100644
+--- a/menu/menu_driver.c
++++ b/menu/menu_driver.c
+@@ -7649,6 +7649,7 @@ void retroarch_menu_running(void)
+    menu_input_t *menu_input        = &menu_st->input_state;
+ 
+    menu_event_starts_afresh = true;
++   video_driver_diag_boundary();
+ 
+    if (menu)
+    {
+@@ -7741,6 +7742,7 @@ void retroarch_menu_running_finished(bool quit)
+    /* Only allow toggling menu off with a proper core */
+    if (runloop_st->current_core_type == CORE_TYPE_DUMMY && !quit)
+       return;
++   video_driver_diag_boundary();
+ 
+    if (menu)
+    {
+diff --git a/msg_hash_lbl_str.h b/msg_hash_lbl_str.h
+index e1d6bc3..3faea87 100644
+--- a/msg_hash_lbl_str.h
++++ b/msg_hash_lbl_str.h
+@@ -1724,6 +1724,7 @@ extern const struct msg_hash_us_lbl_blob_s msg_hash_us_lbl_blob;
+ #define MENU_ENUM_LABEL_ANDROID_INPUT_DISCONNECT_WORKAROUND_STR (msg_hash_us_lbl_blob.m_MENU_ENUM_LABEL_ANDROID_INPUT_DISCONNECT_WORKAROUND)
+ #define MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_FROM_DISPLAY_STR (msg_hash_us_lbl_blob.m_MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_FROM_DISPLAY)
+ #define MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_GATED_STR (msg_hash_us_lbl_blob.m_MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_GATED)
++#define MENU_ENUM_LABEL_DIAGNOSTIC_TRACE_RECORDING_STR (msg_hash_us_lbl_blob.m_MENU_ENUM_LABEL_DIAGNOSTIC_TRACE_RECORDING)
+ #define MENU_ENUM_LABEL_VIDEO_ADAPTIVE_VSYNC_STR (msg_hash_us_lbl_blob.m_MENU_ENUM_LABEL_VIDEO_ADAPTIVE_VSYNC)
+ #define MENU_ENUM_LABEL_VIDEO_GL_DIRECT_SPIRV_STR (msg_hash_us_lbl_blob.m_MENU_ENUM_LABEL_VIDEO_GL_DIRECT_SPIRV)
+ #define MENU_ENUM_LABEL_VIDEO_SMOOTH_STR (msg_hash_us_lbl_blob.m_MENU_ENUM_LABEL_VIDEO_SMOOTH)
+@@ -3584,6 +3585,7 @@ extern const struct msg_hash_us_lbl_blob_s msg_hash_us_lbl_blob;
+ #define MENU_ENUM_LABEL_ANDROID_INPUT_DISCONNECT_WORKAROUND_STR "android_input_disconnect_workaround"
+ #define MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_FROM_DISPLAY_STR "video_frame_time_sample_from_display"
+ #define MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_GATED_STR "video_frame_time_sample_gated"
++#define MENU_ENUM_LABEL_DIAGNOSTIC_TRACE_RECORDING_STR "diagnostic_trace_recording"
+ #define MENU_ENUM_LABEL_VIDEO_ADAPTIVE_VSYNC_STR "video_adaptive_vsync"
+ #define MENU_ENUM_LABEL_VIDEO_GL_DIRECT_SPIRV_STR "video_gl_direct_spirv"
+ #define MENU_ENUM_LABEL_VIDEO_SMOOTH_STR "video_smooth"
+diff --git a/pkg/android/phoenix-common/src/com/retroarch/browser/retroactivity/DiagnosticExport.java b/pkg/android/phoenix-common/src/com/retroarch/browser/retroactivity/DiagnosticExport.java
+new file mode 100644
+index 0000000..555814c
+--- /dev/null
++++ b/pkg/android/phoenix-common/src/com/retroarch/browser/retroactivity/DiagnosticExport.java
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++package com.retroarch.browser.retroactivity;
++
++import android.content.ContentResolver;
++import android.content.ContentValues;
++import android.content.Context;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Environment;
++import android.provider.MediaStore;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.util.UUID;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipOutputStream;
++
++/** Call on a worker only, after native recording stops and closes its files. */
++public final class DiagnosticExport {
++    private DiagnosticExport() {}
++
++    /** Source must be an app-private staging directory. No arbitrary paths
++     * or recursive traversal. Only these explicitly permitted files go out. */
++    public static Uri export(Context context, File staging) throws IOException {
++        if (Build.VERSION.SDK_INT < 29) {
++            throw new IOException("Downloads export requires Android 10+");
++        }
++        File cache = context.getCacheDir().getCanonicalFile();
++        File dir = staging.getCanonicalFile();
++        if (!dir.getPath().startsWith(cache.getPath() + File.separator)) {
++            throw new IOException("Invalid staging directory");
++        }
++        String[] names = {"metadata.json", "trace.csv", "frames.csv", "presentation.csv", "events.csv"};
++        if (!new File(dir, "metadata.json").isFile() ||
++            !(new File(dir, "trace.csv").isFile() || new File(dir, "frames.csv").isFile())) {
++            throw new IOException("Incomplete diagnostic data");
++        }
++        ContentResolver resolver = context.getContentResolver();
++        ContentValues values = new ContentValues();
++        values.put(MediaStore.MediaColumns.DISPLAY_NAME,
++            "retroarch_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0,8) + ".zip");
++        values.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
++        values.put(MediaStore.MediaColumns.RELATIVE_PATH,
++            Environment.DIRECTORY_DOWNLOADS + "/RetroArch-Diagnostics/");
++        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
++        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
++        if (uri == null) throw new IOException("Cannot create Downloads entry");
++        boolean published = false;
++        try {
++            OutputStream output = resolver.openOutputStream(uri, "w");
++            if (output == null) throw new IOException("Cannot open Downloads entry");
++            try (OutputStream raw = output; ZipOutputStream zip = new ZipOutputStream(raw)) {
++                byte[] buffer = new byte[65536];
++                for (String name : names) {
++                    File f = new File(dir, name);
++                    if (!f.isFile()) continue;
++                    if (!f.getCanonicalFile().getParentFile().equals(dir))
++                        throw new IOException("Unexpected staging file path");
++                    zip.putNextEntry(new ZipEntry(name));
++                    try (FileInputStream in = new FileInputStream(f)) {
++                        int n;
++                        while ((n = in.read(buffer)) != -1) zip.write(buffer, 0, n);
++                    }
++                    zip.closeEntry();
++                }
++            }
++            ContentValues ready = new ContentValues();
++            ready.put(MediaStore.MediaColumns.IS_PENDING, 0);
++            if (resolver.update(uri, ready, null, null) != 1)
++                throw new IOException("Cannot publish Downloads entry");
++            published = true;
++            return uri;
++        } finally {
++            if (!published) {
++                try { resolver.delete(uri, null, null); } catch (RuntimeException ignored) {}
++            }
++        }
++    }
++}
+diff --git a/pkg/android/phoenix-common/src/com/retroarch/browser/retroactivity/RetroActivityCommon.java b/pkg/android/phoenix-common/src/com/retroarch/browser/retroactivity/RetroActivityCommon.java
+index 292592a..0f82e29 100644
+--- a/pkg/android/phoenix-common/src/com/retroarch/browser/retroactivity/RetroActivityCommon.java
++++ b/pkg/android/phoenix-common/src/com/retroarch/browser/retroactivity/RetroActivityCommon.java
+@@ -82,6 +82,35 @@ import java.util.Locale;
+  */
+ public class RetroActivityCommon extends NativeActivity
+ {
++    // Native trace data is staged in private cache; only these two files are exported.
++    public String createDiagnosticStaging() throws java.io.IOException {
++        java.io.File dir = java.io.File.createTempFile("ra-diag-", ".stage", getCacheDir());
++        if (!dir.delete() || !dir.mkdir()) throw new java.io.IOException("Cannot create diagnostic staging directory");
++        return dir.getAbsolutePath();
++    }
++
++    public void publishDiagnosticStaging(String path) {
++        final android.content.Context context = getApplicationContext();
++        final java.io.File dir = new java.io.File(path);
++        new Thread(() -> {
++            String result;
++            try {
++                DiagnosticExport.export(context, dir);
++                new java.io.File(dir, "trace.csv").delete();
++                new java.io.File(dir, "metadata.json").delete();
++                dir.delete();
++                result = "Diagnostic ZIP saved in Download/RetroArch-Diagnostics";
++            } catch (Exception e) {
++                // Keep private staging files for recovery, do not report success.
++                android.util.Log.e("RADiagnostics", "Diagnostic export failed", e);
++                result = "Diagnostic export failed; private staging retained";
++            }
++            final String message = result;
++            new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
++                android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show());
++        }, "ra-diag-export").start();
++    }
++
+   static {
+     System.loadLibrary("retroarch-activity");
+   }
+diff --git a/retroarch.c b/retroarch.c
+index 245657d..6ea404f 100644
+--- a/retroarch.c
++++ b/retroarch.c
+@@ -258,6 +258,7 @@
+ #include "version_git.h"
+ 
+ #include "retroarch.h"
++#include "diagnostics/ra_trace.h"
+ #ifdef HAVE_FFMPEG
+ #include "cores/internal_cores.h"
+ #endif
+@@ -4400,6 +4401,7 @@ bool command_event(enum event_command cmd, void *data)
+ #endif
+       case CMD_EVENT_LOAD_STATE:
+          {
++            video_driver_diag_boundary();
+ #ifdef HAVE_CHEEVOS
+             if (rcheevos_hardcore_active())
+             {
+@@ -4432,6 +4434,7 @@ bool command_event(enum event_command cmd, void *data)
+       case CMD_EVENT_UNDO_LOAD_STATE:
+       case CMD_EVENT_UNDO_SAVE_STATE:
+       case CMD_EVENT_LOAD_STATE_FROM_RAM:
++         video_driver_diag_boundary();
+          if (core_session_states_refused())
+             return false;
+          if (!command_event_main_state(cmd))
+@@ -4476,6 +4479,7 @@ bool command_event(enum event_command cmd, void *data)
+          }
+          break;
+       case CMD_EVENT_MENU_TOGGLE:
++         video_driver_diag_boundary();
+ #ifdef HAVE_MENU
+          if (menu_st->flags & MENU_ST_FLAG_ALIVE)
+          {
+@@ -4634,6 +4638,7 @@ bool command_event(enum event_command cmd, void *data)
+          {
+             int  prev_slot = settings->ints.state_slot;
+             bool advanced  = false;
++            video_driver_diag_boundary();
+             if (core_session_states_refused())
+                return false;
+             if (settings->bools.savestate_auto_index)
+@@ -5959,6 +5964,7 @@ bool command_event(enum event_command cmd, void *data)
+          }
+          break;
+       case CMD_EVENT_PAUSE_TOGGLE:
++         video_driver_diag_boundary();
+          {
+             bool paused          = (runloop_st->flags & RUNLOOP_FLAG_PAUSED) ? true : false;
+ #ifdef HAVE_ACCESSIBILITY
+@@ -6002,6 +6008,7 @@ bool command_event(enum event_command cmd, void *data)
+          }
+          break;
+       case CMD_EVENT_UNPAUSE:
++         video_driver_diag_boundary();
+ #ifdef HAVE_NETWORKING
+          if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ALLOW_PAUSE, NULL))
+             break;
+@@ -6010,6 +6017,7 @@ bool command_event(enum event_command cmd, void *data)
+          runloop_pause_checks();
+          break;
+       case CMD_EVENT_PAUSE:
++         video_driver_diag_boundary();
+          /* Allow pausing only when there is an active core. */
+          if (!(runloop_st->flags & RUNLOOP_FLAG_CORE_RUNNING))
+             break;
+@@ -11514,6 +11522,10 @@ static bool retroarch_main_quit_begin(void)
+    bool config_save_on_exit      = settings->bools.config_save_on_exit;
+ #endif
+ 
++#ifdef ANDROID
++   settings->bools.diagnostic_trace_recording = false;
++   ra_trace_finish();
++#endif
+    /* Let the desktop companion snapshot its window/dock layout into
+     * settings_t before the config is written below; its own
+     * deinit runs only after the run loop has left, too late. */
+diff --git a/runloop.c b/runloop.c
+index 6c35871..5ed5700 100644
+--- a/runloop.c
++++ b/runloop.c
+@@ -139,6 +139,7 @@ bool android_get_vfs_authorized_locations(
+ 
+ #include "runtime_file.h"
+ #include "runloop.h"
++#include "diagnostics/ra_trace.h"
+ #include "core_instance.h"
+ #include "core_session.h"
+ #include "core_session_bus.h"
+@@ -5884,6 +5885,7 @@ uint32_t runloop_get_flags(void)
+  * paused and idle while it is away. */
+ void runloop_set_platform_paused(bool paused)
+ {
++   video_driver_diag_boundary();
+    if (paused)
+       runloop_state.flags |=  (RUNLOOP_FLAG_PAUSED | RUNLOOP_FLAG_IDLE);
+    else
+@@ -10795,6 +10797,21 @@ static void runloop_gpu_device_lost(runloop_state_t *runloop_st)
+    command_event(CMD_EVENT_REINIT, &reinit_flags);
+ }
+ 
++/* Keep trace state separate from pacing state. This is diagnostic only. */
++static unsigned runloop_diagnostic_state(runloop_state_t *r)
++{
++   unsigned state = 0;
++#ifdef HAVE_MENU
++   if (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE) state |= RA_TRACE_MENU;
++#endif
++   if (r->flags & RUNLOOP_FLAG_PAUSED) state |= RA_TRACE_PAUSED;
++   if (r->flags & RUNLOOP_FLAG_IDLE) state |= RA_TRACE_IDLE;
++   if (r->flags & RUNLOOP_FLAG_FASTMOTION) state |= RA_TRACE_FAST;
++   if (r->flags & RUNLOOP_FLAG_SLOWMOTION) state |= RA_TRACE_SLOW;
++   if (!runloop_content_loaded() || r->content_switching) state |= RA_TRACE_NO_CONTENT;
++   return state;
++}
++
+ int runloop_iterate(void)
+ {
+    retro_time_t pace_limit_min;
+@@ -10810,6 +10827,7 @@ int runloop_iterate(void)
+    runloop_state_t *runloop_st            = &runloop_state;
+    bool vrr_runloop_enable                = settings->bools.vrr_runloop_enable;
+    retro_time_t current_time;
++   enum runloop_state_enum diagnostic_iteration_state;
+ 
+ #ifdef HAVE_NETWORKING
+    bool netplay_is_enabled                = netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_ENABLED, NULL);
+@@ -10836,10 +10854,15 @@ int runloop_iterate(void)
+     * the core's start, the frame's time and the iteration's end are
+     * this moved on by the counter (RUNLOOP_NOW), and the pair tells the
+     * counter's rate where the platform does not state it */
++   ra_trace_control(&settings->bools.diagnostic_trace_recording,
++         video_driver_thread_wrapper_active());
+    current_time               = cpu_features_get_time_usec();
+    runloop_st->iter_mark      = CPU_FEATURES_MARK_WITH(current_time);
+    runloop_st->iter_time      = current_time;
+    cpu_features_perf_calibrate(current_time);
++   ra_trace_set_state(runloop_diagnostic_state(runloop_st));
++   if (runloop_diagnostic_state(runloop_st))
++      video_driver_diag_boundary();
+ 
+    recording_gpu_poll();
+    runloop_msg_queue_drain_deferred();
+@@ -11039,12 +11062,17 @@ int runloop_iterate(void)
+       core_session_close_failed();
+ #endif
+ 
+-   switch ((enum runloop_state_enum)runloop_check_state(
++   diagnostic_iteration_state = (enum runloop_state_enum)runloop_check_state(
+             input_st, audio_st, video_st,
+             uico_st,
+             ((retroarch_get_flags() & RARCH_FLAGS_ERR_ON_INIT) > 0),
+             settings, current_time, netplay_allow_pause,
+-            netplay_allow_timeskip))
++            netplay_allow_timeskip);
++   ra_trace_set_state(runloop_diagnostic_state(runloop_st)
++         | (diagnostic_iteration_state != RUNLOOP_STATE_ITERATE ? RA_TRACE_OTHER : 0));
++   if (diagnostic_iteration_state != RUNLOOP_STATE_ITERATE || runloop_st->content_switching)
++      video_driver_diag_boundary();
++   switch (diagnostic_iteration_state)
+    {
+       case RUNLOOP_STATE_QUIT:
+          runloop_st->frame_limit_anchor_ns = 0;
+@@ -11224,6 +11252,8 @@ int runloop_iterate(void)
+ 
+    /* Measure the time between core_run() and video_driver_frame() */
+    runloop_st->core_run_time = RUNLOOP_NOW(runloop_st, CPU_FEATURES_MARK());
++   ra_trace_set_state(runloop_diagnostic_state(runloop_st));
++   ra_trace_mark(RA_TRACE_CORE_BEGIN, 0, 0);
+    /* Whether this frame is presented, before the core makes it: a core
+     * that asks (GET_AUDIO_VIDEO_ENABLE) need not render a frame that
+     * fast-forward drops */
+@@ -11266,6 +11296,7 @@ int runloop_iterate(void)
+ #endif
+          frame_advanced = core_run();
+    }
++   ra_trace_mark(RA_TRACE_CORE_END, 0, frame_advanced);
+ 
+ #ifdef HAVE_REWIND
+    /* A push the preemptive frames did not get to take */
+@@ -11517,6 +11548,7 @@ end:
+                end_frame_time);
+          if (to_sleep_us > 0)
+          {
++            ra_trace_mark(RA_TRACE_TIMER_BEGIN, 0, to_sleep_us);
+ #if defined(__EMSCRIPTEN__) && !defined(EMSCRIPTEN_ASYNCIFY) && !defined(PROXY_TO_PTHREAD)
+             /* Emscripten paces through a deferred main loop timeout
+              * that is expressed in whole milliseconds, so it cannot
+@@ -11572,6 +11604,9 @@ end:
+                now = cpu_features_get_time_usec();
+             }
+ #endif
++            if (ra_trace_active())
++               ra_trace_mark(RA_TRACE_TIMER_END, 0,
++                     cpu_features_get_time_usec() - runloop_st->frame_limit_anchor_ns/1000);
+             return 1;
+          }
+ 
+diff --git a/settings/settings_def_video_frame_time_sample.h b/settings/settings_def_video_frame_time_sample.h
+index b2040d7..5dc7ad3 100644
+--- a/settings/settings_def_video_frame_time_sample.h
++++ b/settings/settings_def_video_frame_time_sample.h
+@@ -18,4 +18,9 @@ S_BOOL_EX(video_frame_time_sample_gated, VIDEO_FRAME_TIME_SAMPLE_GATED,
+       setting_bool_action_left_with_refresh,
+       setting_bool_action_right_with_refresh, 0,
+       "Sample Frame Time Only In Stable State",
+-      "Restrict 'Estimated Screen Refresh Rate' sampling to frames where content is running cleanly (not menu, not paused, not fast-forwarding, frame time within a sanity envelope). The diagnostic readout becomes a real signal at the cost of slower convergence after content load.")
++      "Restrict 'Estimated Screen Refresh Rate' sampling to frames where content is running cleanly (not menu, not paused, not fast-forwarding, no cross-state intervals). The diagnostic readout becomes a real signal at the cost of slower convergence after content load.")
++
++S_BOOL(diagnostic_trace_recording, DIAGNOSTIC_TRACE_RECORDING,
++      "diagnostic_trace_recording", false, SD_FLAG_NONE, 0, CMD_EVENT_NONE,
++      "Diagnostic Trace Recording",
++      "ON starts an in-memory trace. OFF stops and exports a ZIP to Downloads/RetroArch-Diagnostics on Android. Requires Threaded Video Pipeline OFF. Do not save configuration while recording.")

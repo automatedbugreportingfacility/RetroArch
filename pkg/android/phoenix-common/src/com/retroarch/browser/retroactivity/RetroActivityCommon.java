@@ -82,6 +82,35 @@ import java.util.Locale;
  */
 public class RetroActivityCommon extends NativeActivity
 {
+    // Native trace data is staged in private cache; only these two files are exported.
+    public String createDiagnosticStaging() throws java.io.IOException {
+        java.io.File dir = java.io.File.createTempFile("ra-diag-", ".stage", getCacheDir());
+        if (!dir.delete() || !dir.mkdir()) throw new java.io.IOException("Cannot create diagnostic staging directory");
+        return dir.getAbsolutePath();
+    }
+
+    public void publishDiagnosticStaging(String path) {
+        final android.content.Context context = getApplicationContext();
+        final java.io.File dir = new java.io.File(path);
+        new Thread(() -> {
+            String result;
+            try {
+                DiagnosticExport.export(context, dir);
+                new java.io.File(dir, "trace.csv").delete();
+                new java.io.File(dir, "metadata.json").delete();
+                dir.delete();
+                result = "Diagnostic ZIP saved in Download/RetroArch-Diagnostics";
+            } catch (Exception e) {
+                // Keep private staging files for recovery, do not report success.
+                android.util.Log.e("RADiagnostics", "Diagnostic export failed", e);
+                result = "Diagnostic export failed; private staging retained";
+            }
+            final String message = result;
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show());
+        }, "ra-diag-export").start();
+    }
+
   static {
     System.loadLibrary("retroarch-activity");
   }

@@ -756,6 +756,7 @@ typedef struct settings
       bool video_force_aspect;
       bool video_frame_delay_auto;
       bool video_frame_time_sample_gated;
+      bool diagnostic_trace_recording;
       bool video_frame_time_sample_from_display;
       bool video_crop_overscan;
       bool video_aspect_ratio_auto;

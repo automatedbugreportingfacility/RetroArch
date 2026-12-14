@@ -7649,6 +7649,7 @@ void retroarch_menu_running(void)
    menu_input_t *menu_input        = &menu_st->input_state;
 
    menu_event_starts_afresh = true;
+   video_driver_diag_boundary();
 
    if (menu)
    {
@@ -7741,6 +7742,7 @@ void retroarch_menu_running_finished(bool quit)
    /* Only allow toggling menu off with a proper core */
    if (runloop_st->current_core_type == CORE_TYPE_DUMMY && !quit)
       return;
+   video_driver_diag_boundary();
 
    if (menu)
    {

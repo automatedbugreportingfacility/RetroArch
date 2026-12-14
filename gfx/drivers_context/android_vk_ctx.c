@@ -33,6 +33,7 @@
 #include "../../frontend/drivers/platform_unix.h"
 #include "../../verbosity.h"
 #include "../../configuration.h"
+#include "../../diagnostics/ra_trace.h"
 
 typedef struct
 {
@@ -266,7 +267,18 @@ static void android_gfx_ctx_vk_swap_buffers(void *data)
       if (and->vk.swapchain != VK_NULL_HANDLE)
          vulkan_present(&and->vk, and->vk.context.current_swapchain_index);
    }
+   ra_trace_mark(RA_TRACE_ACQUIRE_BEGIN, 0, 0);
    vulkan_acquire_next_image(&and->vk);
+   ra_trace_mark(RA_TRACE_ACQUIRE_END, 0,
+         (and->vk.context.flags & VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN) != 0);
+   /* Independent display feedback, even when the ordinary HUD measures
+    * loop cadence. If the ordinary display sampling is enabled, its query
+    * already records feedback; don't consume the same API twice. */
+   if (ra_trace_active() && and->vk.display_timing_supported
+         && and->vk.display_timing_query
+         && !config_get_ptr()->bools.video_frame_time_sample_from_display
+         && (and->vk.present_id & 3u) == 0)
+      (void)vulkan_last_present_time(&and->vk);
 }
 
 static void android_gfx_ctx_vk_set_swap_interval(void *data, int swap_interval)
