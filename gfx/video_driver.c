@@ -927,9 +927,17 @@ static ra_frame_metrics_t diagnostic_metrics;
 static int64_t diagnostic_scratch[MEASURE_FRAME_TIME_SAMPLES_COUNT];
 static retro_time_t diagnostic_metrics_time;
 static uint64_t diagnostic_metrics_count;
+static ra_core_intervals_t diagnostic_core_intervals;
+static ra_frame_metrics_t diagnostic_core_metrics;
+
+void video_driver_diag_core_start(bool eligible, int64_t now_us)
+{
+   ra_core_interval_push(&diagnostic_core_intervals, eligible, now_us);
+}
 
 void video_driver_diag_boundary(void)
 {
+   diagnostic_core_intervals.baseline_valid = 0;
    if (video_driver_st.diagnostic_baseline_valid || video_driver_st.last_present_time)
       ra_trace_mark(RA_TRACE_BOUNDARY, 0, 0);
    video_driver_st.diagnostic_baseline_valid = 0;
@@ -6942,6 +6950,8 @@ void video_driver_monitor_reset(void)
    diagnostic_metrics_count = 0;
    diagnostic_metrics_time = 0;
    memset(&diagnostic_metrics, 0, sizeof(diagnostic_metrics));
+   memset(&diagnostic_core_intervals, 0, sizeof(diagnostic_core_intervals));
+   memset(&diagnostic_core_metrics, 0, sizeof(diagnostic_core_metrics));
    video_driver_diag_boundary();
 }
 
@@ -11441,6 +11451,8 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
             video_st->frame_time_count);
       if (diagnostic_metrics_count != video_st->frame_time_count || !diagnostic_metrics_time)
          diagnostic_metrics = ra_frame_measure(video_st->frame_time_samples, n, diagnostic_scratch);
+      diagnostic_core_metrics = ra_frame_measure(diagnostic_core_intervals.samples,
+            diagnostic_core_intervals.count, NULL);
       diagnostic_metrics_count = video_st->frame_time_count;
       diagnostic_metrics_time = diagnostic_now;
    }
@@ -11540,7 +11552,10 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
        * is no deviation to show. */
       if (!diagnostic_threaded && diagnostic_metrics.count >= 2)
          __len = video_driver_stat_appendf(video_st->stat_text, __len,
-               " -Deviation:%6.2f %%\n", 100.0f * stddev);
+               " -%s dev:%6.2f %%\n", video_st->frame_time_from_display ? "Display" : "Callback", 100.0f * stddev);
+      if (!diagnostic_threaded && diagnostic_core_metrics.count >= 2 && diagnostic_core_metrics.mean > 0)
+         __len = video_driver_stat_appendf(video_st->stat_text, __len,
+               " -Core start dev:%5.2f %%\n", 100.0 * diagnostic_core_metrics.sd / diagnostic_core_metrics.mean);
 
       __len = video_driver_stat_appendf(video_st->stat_text, __len,
             " Frames:  %8" PRIu64"\n", video_st->frame_count);

@@ -369,6 +369,10 @@ typedef struct vulkan_context
     * against the mode a new swap_interval resolves to so a request
     * that would not change the swapchain does not recreate it. */
    VkPresentModeKHR swapchain_present_mode;
+#ifdef ANDROID
+   unsigned diagnostic_pre_transform;
+   unsigned diagnostic_current_transform;
+#endif
 
    uint16_t flags;
    int8_t swap_interval;

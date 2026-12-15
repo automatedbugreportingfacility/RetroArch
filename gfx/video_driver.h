@@ -2542,6 +2542,7 @@ bool video_driver_get_prev_video_out(void);
 
 void video_driver_monitor_reset(void);
 void video_driver_diag_boundary(void);
+void video_driver_diag_core_start(bool eligible, int64_t now_us);
 
 void video_driver_set_aspect_ratio(void);
 

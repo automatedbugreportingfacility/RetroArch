@@ -17,6 +17,26 @@ static INLINE int ra_frame_interval_accept(int *baseline_valid,
    return accepted;
 }
 
+/* Core-start ring, independent of the callback/display estimator. */
+#define RA_CORE_INTERVAL_CAPACITY 2048u
+typedef struct ra_core_intervals {
+   int64_t samples[RA_CORE_INTERVAL_CAPACITY];
+   int64_t last_us;
+   unsigned count, next;
+   int baseline_valid;
+} ra_core_intervals_t;
+static INLINE void ra_core_interval_push(ra_core_intervals_t *r, int eligible, int64_t now)
+{
+   int64_t interval = now - r->last_us;
+   if (ra_frame_interval_accept(&r->baseline_valid, eligible, 1, interval))
+   {
+      r->samples[r->next] = interval;
+      r->next = (r->next + 1) % RA_CORE_INTERVAL_CAPACITY;
+      if (r->count < RA_CORE_INTERVAL_CAPACITY) ++r->count;
+   }
+   r->last_us = now;
+}
+
 typedef struct ra_frame_metrics
 {
    unsigned count;

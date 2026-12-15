@@ -16,6 +16,7 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "../../diagnostics/ra_trace.h"
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
@@ -3419,7 +3420,7 @@ static void android_input_publish(android_input_t *android)
    android_pointers_publish(&p);
 }
 
-static void android_input_poll(void *data)
+static void android_input_poll_impl(void *data)
 {
    int ident;
    int timeout;
@@ -3451,6 +3452,7 @@ static void android_input_poll(void *data)
    android_press_window_ns =
       (int64_t)input_config_get_block_timeout() * 1000000;
 
+   ra_trace_checkpoint(RA_TRACE_LOOPER_BEGIN);
    while ((ident =
             ALooper_pollOnce(timeout, NULL, NULL, NULL)) >= 0)
    {
@@ -3469,6 +3471,7 @@ static void android_input_poll(void *data)
       {
          input_driver_platform_request(INPUT_PLATFORM_SHUTDOWN);
          android_input_publish(android);
+         ra_trace_checkpoint(RA_TRACE_LOOPER_END);
          return;
       }
 
@@ -3476,10 +3479,12 @@ static void android_input_poll(void *data)
       {
          android_input_publish(android);
          android_input_reinit();
+         ra_trace_checkpoint(RA_TRACE_LOOPER_END);
          return;
       }
    }
 
+   ra_trace_checkpoint(RA_TRACE_LOOPER_END);
    if (android && android_app)
    {
       android_input_poll_events(android, android_app);
@@ -3498,6 +3503,13 @@ static void android_input_poll(void *data)
             MIN(android->pointer_count, MAX_TOUCH));
 
    android_input_focus_settle(android_app);
+}
+
+static void android_input_poll(void *data)
+{
+   ra_trace_checkpoint(RA_TRACE_INPUT_BEGIN);
+   android_input_poll_impl(data);
+   ra_trace_checkpoint(RA_TRACE_INPUT_END);
 }
 
 bool android_run_events(void *data)

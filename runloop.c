@@ -10812,7 +10812,7 @@ static unsigned runloop_diagnostic_state(runloop_state_t *r)
    return state;
 }
 
-int runloop_iterate(void)
+static int runloop_iterate_impl(void)
 {
    retro_time_t pace_limit_min;
    retro_time_t pace_now;
@@ -10854,8 +10854,6 @@ int runloop_iterate(void)
     * the core's start, the frame's time and the iteration's end are
     * this moved on by the counter (RUNLOOP_NOW), and the pair tells the
     * counter's rate where the platform does not state it */
-   ra_trace_control(&settings->bools.diagnostic_trace_recording,
-         video_driver_thread_wrapper_active());
    current_time               = cpu_features_get_time_usec();
    runloop_st->iter_mark      = CPU_FEATURES_MARK_WITH(current_time);
    runloop_st->iter_time      = current_time;
@@ -10924,11 +10922,13 @@ int runloop_iterate(void)
    /* Outside the core. APP_CMD_PAUSE is read by the input driver's poll,
     * which a core enters from within retro_run(), so the save it asks for
     * is performed here instead of where the command arrives. */
+   ra_trace_checkpoint(RA_TRACE_PRE_ANDROID);
    android_input_flush_pending_state();
 
    /* Same poll, same reason: entering Java is only safe on the OS
     * stack, and a libco core reaches the poll on its own. */
    android_input_flush_pending_haptics();
+   ra_trace_checkpoint(RA_TRACE_POST_ANDROID);
 #endif
 
    /* Tick deferred shader compilation (one pass per frame) */
@@ -11062,12 +11062,14 @@ int runloop_iterate(void)
       core_session_close_failed();
 #endif
 
+   ra_trace_checkpoint(RA_TRACE_STATE_CHECK_BEGIN);
    diagnostic_iteration_state = (enum runloop_state_enum)runloop_check_state(
             input_st, audio_st, video_st,
             uico_st,
             ((retroarch_get_flags() & RARCH_FLAGS_ERR_ON_INIT) > 0),
             settings, current_time, netplay_allow_pause,
             netplay_allow_timeskip);
+   ra_trace_checkpoint(RA_TRACE_STATE_CHECK_END);
    ra_trace_set_state(runloop_diagnostic_state(runloop_st)
          | (diagnostic_iteration_state != RUNLOOP_STATE_ITERATE ? RA_TRACE_OTHER : 0));
    if (diagnostic_iteration_state != RUNLOOP_STATE_ITERATE || runloop_st->content_switching)
@@ -11236,7 +11238,11 @@ int runloop_iterate(void)
 
 #ifdef HAVE_THREADS
    if (runloop_st->flags & RUNLOOP_FLAG_AUTOSAVE)
+   {
+      ra_trace_checkpoint(RA_TRACE_AUTOSAVE_LOCK_BEGIN);
       autosave_lock();
+      ra_trace_checkpoint(RA_TRACE_AUTOSAVE_LOCK_END);
+   }
 #endif
 
    /* driver_camera_start() raised the bit only with a pollable
@@ -11253,7 +11259,10 @@ int runloop_iterate(void)
    /* Measure the time between core_run() and video_driver_frame() */
    runloop_st->core_run_time = RUNLOOP_NOW(runloop_st, CPU_FEATURES_MARK());
    ra_trace_set_state(runloop_diagnostic_state(runloop_st));
+   video_driver_diag_core_start(runloop_diagnostic_state(runloop_st) == 0
+         && !video_driver_thread_wrapper_active(), runloop_st->core_run_time);
    ra_trace_mark(RA_TRACE_CORE_BEGIN, 0, 0);
+   ra_trace_checkpoint(RA_TRACE_CORE_CPU_BEGIN);
    /* Whether this frame is presented, before the core makes it: a core
     * that asks (GET_AUDIO_VIDEO_ENABLE) need not render a frame that
     * fast-forward drops */
@@ -11296,6 +11305,7 @@ int runloop_iterate(void)
 #endif
          frame_advanced = core_run();
    }
+   ra_trace_checkpoint(RA_TRACE_CORE_CPU_END);
    ra_trace_mark(RA_TRACE_CORE_END, 0, frame_advanced);
 
 #ifdef HAVE_REWIND
@@ -11383,6 +11393,7 @@ int runloop_iterate(void)
       content_save_state_automatic(current_time);
 
 end:
+   ra_trace_checkpoint(RA_TRACE_PACE_BEGIN);
    if (vrr_runloop_enable)
    {
       if (runloop_st->flags & RUNLOOP_FLAG_FASTMOTION)
@@ -11575,10 +11586,12 @@ end:
             if (until)
                until                   += runloop_st->iter_mark;
 #endif
+            ra_trace_deadline(RA_TRACE_SLEEP_PLAN, runloop_st->frame_limit_margin, deadline);
             if (to_sleep_us > runloop_st->frame_limit_margin)
             {
                const retro_time_t asked_until =
                      deadline - runloop_st->frame_limit_margin;
+               ra_trace_checkpoint(RA_TRACE_SLEEP_BEGIN);
                retro_sleep_until_us(asked_until);
 #ifdef CPU_FEATURES_PERF_COUNTER_CHEAP
                if (until)
@@ -11586,10 +11599,13 @@ end:
                else
 #endif
                   now = cpu_features_get_time_usec();
+               ra_trace_checkpoint(RA_TRACE_SLEEP_END);
+               ra_trace_mark(RA_TRACE_SLEEP_RESULT, runloop_st->frame_limit_margin, now - asked_until);
                runloop_st->frame_limit_margin = runloop_pace_margin_update(
                      runloop_st->frame_limit_margin,
                      now - asked_until, frame_limit_min);
             }
+            ra_trace_checkpoint(RA_TRACE_SPIN_BEGIN);
 #ifdef CPU_FEATURES_PERF_COUNTER_CHEAP
             if (until)
             {
@@ -11607,6 +11623,7 @@ end:
             if (ra_trace_active())
                ra_trace_mark(RA_TRACE_TIMER_END, 0,
                      cpu_features_get_time_usec() - runloop_st->frame_limit_anchor_ns/1000);
+            ra_trace_checkpoint(RA_TRACE_SPIN_END);
             return 1;
          }
 
@@ -11631,6 +11648,21 @@ driver_paced:
    }
 
    return 0;
+}
+
+int runloop_iterate(void)
+{
+   int ret;
+#ifdef ANDROID
+   settings_t *settings = config_get_ptr();
+   ra_trace_control(&settings->bools.diagnostic_trace_recording,
+         video_driver_thread_wrapper_active());
+   ra_trace_set_state(runloop_diagnostic_state(&runloop_state));
+   ra_trace_checkpoint(RA_TRACE_ITER_BEGIN);
+#endif
+   ret = runloop_iterate_impl();
+   ra_trace_checkpoint(RA_TRACE_ITER_END);
+   return ret;
 }
 
 void runloop_msg_queue_deinit(void)

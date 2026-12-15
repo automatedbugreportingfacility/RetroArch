@@ -2247,7 +2247,9 @@ static void vulkan_upload_batch_submit(vk_t *vk)
 #ifdef HAVE_THREADS
    slock_lock(vk->context->queue_lock);
 #endif
+   ra_trace_mark(RA_TRACE_UPLOAD_SUBMIT_BEGIN, 0, 0);
    res = vkQueueSubmit(vk->context->queue, 1, &submit_info, fence);
+   ra_trace_mark(RA_TRACE_UPLOAD_SUBMIT_END, 0, res);
 #ifdef HAVE_THREADS
    slock_unlock(vk->context->queue_lock);
 #endif
@@ -15255,8 +15257,11 @@ static void vulkan_record_service(const video_frame_info_t *info)
 static VkResult vulkan_record_submit(vk_t *vk, const VkSubmitInfo *submit,
       unsigned frame_index, record_android_capture_renderer_t *recording)
 {
-   VkResult result = vkQueueSubmit(vk->context->queue, 1, submit,
+   VkResult result;
+   ra_trace_mark(RA_TRACE_SUBMIT_BEGIN, frame_index, 0);
+   result = vkQueueSubmit(vk->context->queue, 1, submit,
          vk->context->swapchain_fences[frame_index]);
+   ra_trace_mark(RA_TRACE_SUBMIT_END, frame_index, result);
    vk->context->swapchain_fences_signalled[frame_index] = result == VK_SUCCESS;
    if (recording)
       recording->submitted(recording->context, result);
@@ -17339,9 +17344,11 @@ static bool vulkan_frame(void *data, const void *frame,
    vulkan_upload_batch_submit(vk);
 
 #ifdef HAVE_THREADS
+   ra_trace_checkpoint(RA_TRACE_QUEUE_LOCK_BEGIN);
    c_lock = cpu_features_get_perf_counter();
    slock_lock(vk->context->queue_lock);
    c_lock = cpu_features_get_perf_counter() - c_lock;
+   ra_trace_checkpoint(RA_TRACE_QUEUE_LOCK_END);
 #endif
 #if defined(ANDROID) \
       && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \

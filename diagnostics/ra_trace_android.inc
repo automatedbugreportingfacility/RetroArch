@@ -2,6 +2,7 @@
 #include "ra_trace_buffer.h"
 #include <time.h>
 #include <unistd.h>
+#include <sched.h>
 #include "../frontend/drivers/platform_unix.h"
 #include "../version_git.h"
 
@@ -13,9 +14,13 @@ static uint64_t ra_trace_iteration;
 static uint64_t ra_trace_stop_ns;
 static uint32_t ra_trace_generation = 1;
 static int ra_trace_timing_supported = -1;
+static int ra_trace_timing_details = -1;
 static uint64_t ra_trace_feedback_count;
 static uint64_t ra_trace_latest_present_ns;
-static char ra_trace_start_metadata[1024];
+static uint64_t ra_trace_swap_dims, ra_trace_swap_mode;
+static unsigned ra_trace_swap_transform, ra_trace_swap_current_transform, ra_trace_swap_images;
+static bool ra_trace_swap_info_valid, ra_trace_swap_info_emitted;
+static char ra_trace_start_metadata[1536];
 
 static uint64_t ra_trace_clock_ns(void)
 {
@@ -37,8 +42,57 @@ void ra_trace_mark(unsigned event, uint64_t id, int64_t value)
          if (ra_trace_timing_supported == (int)value) return;
          ra_trace_timing_supported = (int)value;
       }
+      if (event == RA_TRACE_TIMING_DETAILS)
+      {
+         if (ra_trace_timing_details == (int)value) return;
+         ra_trace_timing_details = (int)value;
+      }
       ra_trace_buffer_add(&ra_trace_buf, ra_trace_clock_ns(),
             ra_trace_iteration,event,ra_trace_state,id,value);
+   }
+}
+void ra_trace_checkpoint(unsigned event)
+{
+   if (ra_trace_active())
+   {
+      struct timespec ts;
+      uint64_t wall = ra_trace_clock_ns();
+      int cpu = sched_getcpu();
+      int64_t cpu_ns = -1;
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+         cpu_ns = (int64_t)ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec;
+      ra_trace_buffer_add(&ra_trace_buf, wall, ra_trace_iteration, event,
+            ra_trace_state, cpu < 0 ? 0 : (uint64_t)cpu + 1, cpu_ns);
+   }
+}
+void ra_trace_deadline(unsigned event, uint64_t id, int64_t absolute_us)
+{
+   if (ra_trace_active())
+      ra_trace_mark(event, id, absolute_us * INT64_C(1000) - (int64_t)ra_trace_buf.start_ns);
+}
+void ra_trace_swapchain_info(uint64_t mode, uint64_t dims, unsigned transform,
+      unsigned current_transform, unsigned images)
+{
+   /* Emit once per distinct configuration, including at capture start. */
+   if (!ra_trace_owner) return;
+   if (!ra_trace_swap_info_valid || mode != ra_trace_swap_mode
+         || dims != ra_trace_swap_dims || transform != ra_trace_swap_transform
+         || current_transform != ra_trace_swap_current_transform || images != ra_trace_swap_images)
+   {
+      ra_trace_swap_mode = mode;
+      ra_trace_swap_dims = dims;
+      ra_trace_swap_transform = transform;
+      ra_trace_swap_current_transform = current_transform;
+      ra_trace_swap_images = images;
+      ra_trace_swap_info_valid = true;
+      ra_trace_swap_info_emitted = false;
+   }
+   if (ra_trace_active() && !ra_trace_swap_info_emitted)
+   {
+      ra_trace_mark(RA_TRACE_SWAPCHAIN_INFO, mode, (int64_t)dims);
+      ra_trace_mark(RA_TRACE_SWAPCHAIN_TRANSFORM,
+            ((uint64_t)current_transform << 32) | transform, images);
+      ra_trace_swap_info_emitted = true;
    }
 }
 void ra_trace_set_state(unsigned state)
@@ -58,6 +112,8 @@ void ra_trace_swapchain_reset(void)
       ra_trace_mark(RA_TRACE_SWAPCHAIN,ra_trace_generation,0);
       ++ra_trace_generation;
       ra_trace_timing_supported = -1;
+      ra_trace_timing_details = -1;
+      ra_trace_swap_info_emitted = false;
    }
 }
 void ra_trace_feedback(unsigned type, uint64_t id, uint64_t absolute_ns)
@@ -120,10 +176,10 @@ static bool ra_trace_export(void)
    if (!ok) goto out_dir;
    fp=fopen(meta_path,"wb");
    if (!fp) { ok=false; goto out_dir; }
-   meta_ok=fprintf(fp,"{\n%s,\n\"records\":%" PRIu64 ",\n\"dropped_records\":%" PRIu64 ",\n\"duration_ns\":%" PRIu64
+   meta_ok=fprintf(fp,"{\n%s,\n\"records\":%" PRIu64 ",\n\"dropped_records\":%" PRIu64 ",\n\"duration_ns\":%" PRIu64 ",\n\"start_monotonic_ns\":%" PRIu64
          ",\n\"presentation_feedback_records\":%" PRIu64 ",\n\"last_display_timing_support\":%d\n}\n",
          ra_trace_start_metadata,(uint64_t)ra_trace_buf.count,ra_trace_buf.dropped,
-         ra_trace_stop_ns-ra_trace_buf.start_ns,ra_trace_feedback_count,ra_trace_timing_supported)>=0;
+         ra_trace_stop_ns-ra_trace_buf.start_ns,ra_trace_buf.start_ns,ra_trace_feedback_count,ra_trace_timing_supported)>=0;
    if (fclose(fp)!=0) meta_ok=false;
    ok=meta_ok;
    if (ok)
@@ -160,6 +216,8 @@ void ra_trace_control(bool *enable, bool threaded)
    video_driver_state_t *v = video_state_get_ptr();
    const char *vid;
    const char *aud;
+   struct timespec boot_ts;
+   int64_t boot_ns = -1;
    if (!ra_trace_owner) *enable=false; /* Never resume a saved recording at startup. */
    ra_trace_owner=1;
    if (ra_trace_recording) ++ra_trace_iteration;
@@ -197,21 +255,27 @@ void ra_trace_control(bool *enable, bool threaded)
    }
    /* Start time after prefault; no synthetic allocation interval in trace. */
    ra_trace_buf.start_ns=ra_trace_clock_ns();
+#ifdef CLOCK_BOOTTIME
+   if (clock_gettime(CLOCK_BOOTTIME, &boot_ts) == 0)
+      boot_ns = (int64_t)boot_ts.tv_sec * INT64_C(1000000000) + boot_ts.tv_nsec;
+#endif
    ra_trace_iteration=0;
    ra_trace_generation=1;
    ra_trace_timing_supported=-1;
+   ra_trace_timing_details=-1;
+   ra_trace_swap_info_emitted=false;
    ra_trace_feedback_count=0;
    ra_trace_latest_present_ns=0;
    vid=video_driver_get_ident();
    aud=audio_driver_get_ident();
    /* Driver identifiers are internal, fixed strings, not user paths. */
    snprintf(ra_trace_start_metadata,sizeof(ra_trace_start_metadata),
-      "\"schema\":1,\n\"base_commit\":\"493eec70e85c48d06cea7825edbb5b02dc0dbf5a\",\n"
-      "\"diagnostic_revision\":\"diag-v1\",\n\"build_git_version\":\"%s\",\n\"clock\":\"CLOCK_MONOTONIC, relative ns\",\n"
+      "\"schema\":2,\n\"base_commit\":\"493eec70e85c48d06cea7825edbb5b02dc0dbf5a\",\n"
+      "\"diagnostic_revision\":\"diag-v2\",\n\"build_git_version\":\"%s\",\n\"clock\":\"CLOCK_MONOTONIC, relative ns\",\n"
       "\"core_fps\":%.9g,\n\"core_sample_rate\":%.9g,\n\"configured_display_hz\":%.9g,\n"
       "\"video_driver\":\"%s\",\n\"audio_driver\":\"%s\",\n"
       "\"vsync\":%d,\n\"audio_sync\":%d,\n\"exact_content_rate\":%d,\n"
-      "\"gated_sampling\":%d,\n\"display_sampling\":%d,\n\"swap_interval\":%u,\n\"frame_delay\":%u,\n\"auto_frame_delay\":%d,\n\"threaded_video\":0",
+      "\"gated_sampling\":%d,\n\"display_sampling\":%d,\n\"swap_interval\":%u,\n\"frame_delay\":%u,\n\"auto_frame_delay\":%d,\n\"threaded_video\":0,\n\"start_boottime_ns\":%" PRId64 ",\n\"runloop_tid\":%d,\n\"process_pid\":%d",
 #ifdef HAVE_GIT_VERSION
       retroarch_git_version,
 #else
@@ -221,7 +285,7 @@ void ra_trace_control(bool *enable, bool threaded)
       vid?vid:"unknown",aud?aud:"unknown",s->bools.video_vsync,s->bools.audio_sync,
       s->bools.vrr_runloop_enable,s->bools.video_frame_time_sample_gated,
       s->bools.video_frame_time_sample_from_display,s->uints.video_swap_interval,
-      s->uints.video_frame_delay,s->bools.video_frame_delay_auto);
+      s->uints.video_frame_delay,s->bools.video_frame_delay_auto,boot_ns,(int)gettid(),(int)getpid());
    ra_trace_recording=true;
    ra_trace_mark(RA_TRACE_STATE,0,ra_trace_state);
    ra_trace_notify("Diagnostic trace recording");

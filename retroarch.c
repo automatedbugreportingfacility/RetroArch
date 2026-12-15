@@ -7647,10 +7647,14 @@ int rarch_main(int argc, char *argv[], void *data)
    {
       int ret;
       bool app_exit     = false;
+      ra_trace_checkpoint(RA_TRACE_COMPANION_BEGIN);
       ui_companion_driver_wimp_iterate();
+      ra_trace_checkpoint(RA_TRACE_COMPANION_END);
       ret = runloop_iterate();
 
+      ra_trace_checkpoint(RA_TRACE_TASK_BEGIN);
       task_queue_check();
+      ra_trace_checkpoint(RA_TRACE_TASK_END);
 
 #ifdef HAVE_MIST
    steam_poll();

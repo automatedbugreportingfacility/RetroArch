@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <inttypes.h>
 #include <string.h>
-#define RA_TRACE_CAPACITY 524288u
+#define RA_TRACE_CAPACITY 1048576u
 
 typedef struct ra_trace_record {
    uint64_t time_ns, iteration, id;

@@ -2690,6 +2690,12 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
       vk->fse_release = vkGetDeviceProcAddr(vk->context.device,
                "vkReleaseFullScreenExclusiveModeEXT");
    }
+#endif
+
+   /* The optional GOOGLE display timing extension is not Win32-specific.
+    * Resolve its query on Android too; v1 could enable it at device
+    * creation but never obtain the entrypoint. */
+#if defined(VK_USE_PLATFORM_WIN32_KHR) || defined(ANDROID)
    vk->display_timing_query = NULL;
    vk->present_id           = 0;
    if (vk->display_timing_supported)
@@ -6132,6 +6138,10 @@ dxgi_unavailable:
    vk->context.swapchain_dims         = VIDEO_SCALE_PACK(swapchain_size.width,
          swapchain_size.height);
    vk->context.swapchain_present_mode = swapchain_present_mode;
+#ifdef ANDROID
+   vk->context.diagnostic_pre_transform = info.preTransform;
+   vk->context.diagnostic_current_transform = surface_properties.currentTransform;
+#endif
 #ifdef VULKAN_HDR_SWAPCHAIN
    vk->context.swapchain_colour_space = format.colorSpace;
 #endif /* VULKAN_HDR_SWAPCHAIN */
@@ -8007,6 +8017,15 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
    {
       bool supported = vk->display_timing_supported && vk->display_timing_query;
       ra_trace_mark(RA_TRACE_TIMING_SUPPORT, 0, supported);
+      ra_trace_mark(RA_TRACE_TIMING_DETAILS, 0,
+            (vk->display_timing_supported ? 1 : 0)
+               | (vk->display_timing_query ? 2 : 0));
+      ra_trace_swapchain_info(vk->context.swapchain_present_mode,
+            ((uint64_t)VIDEO_SCALE_W(vk->context.swapchain_dims) << 32)
+               | VIDEO_SCALE_H(vk->context.swapchain_dims),
+            vk->context.diagnostic_pre_transform,
+            vk->context.diagnostic_current_transform,
+            vk->context.num_swapchain_images);
    }
 #endif
 
@@ -8020,7 +8039,11 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
    present.pResults                = &result;
 
    /* An ID per present, so the timing query below can name it. */
-   if (vk->display_timing_supported && vk->display_timing_query)
+   if (vk->display_timing_supported && vk->display_timing_query
+#ifdef ANDROID
+         && (ra_trace_active() || config_get_ptr()->bools.video_frame_time_sample_from_display)
+#endif
+      )
    {
       times.sType                = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
       times.pNext                = NULL;
