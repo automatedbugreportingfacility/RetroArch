@@ -6,6 +6,12 @@
 #include "../frontend/drivers/platform_unix.h"
 #include "../version_git.h"
 
+/* Bionic hides sched_getcpu() behind GNU feature-test macros. Griffin
+ * has already included system headers; the public symbol exists on API 21. */
+#if !defined(__USE_GNU)
+extern int sched_getcpu(void);
+#endif
+
 static __thread int ra_trace_owner;
 static ra_trace_buffer_t ra_trace_buf;
 static bool ra_trace_recording;
